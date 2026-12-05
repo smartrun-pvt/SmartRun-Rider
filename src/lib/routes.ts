@@ -1,0 +1,1433 @@
+import crypto from 'crypto';
+import { Router, type Request, type Response, type NextFunction } from 'express';
+import rateLimit from 'express-rate-limit';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { getServerEnv, ConfigError } from './env';
+import { logger, maskPhone } from './logger';
+import { verifyFirebaseIdToken } from './firebaseAdmin';
+import { createSupabaseAnonClient, getSupabaseAdmin } from './supabase';
+import { requireRider } from './authMiddleware';
+import {
+  deliverOrderBodySchema,
+  earningsQuerySchema,
+  formatZodError,
+  locationBodySchema,
+  loginBodySchema,
+  normalizePhoneVariants,
+  orderIdParamSchema,
+  orderStatusBodySchema,
+  partnerStatusBodySchema,
+  shiftBookBodySchema,
+  shiftsQuerySchema,
+} from './schemas';
+import { locationThrottleGuard, MAX_WRONG_OTP_ATTEMPTS, otpAttemptGuard } from './guards';
+import type {
+  DeliveryPartnerRow,
+  RiderEarningRow,
+  RiderPayoutRow,
+  RiderShiftRow,
+  SanitizedPartnerProfile,
+} from './types';
+
+function toSanitizedProfile(partner: DeliveryPartnerRow): SanitizedPartnerProfile {
+  return {
+    id: partner.id,
+    name: partner.name || partner.full_name || 'Delivery Partner',
+    phone: partner.phone,
+    email: partner.email ?? null,
+    kyc_status: partner.kyc_status ?? 'pending',
+    is_online: Boolean(partner.is_online),
+    is_active: Boolean(partner.is_active),
+    vehicle_type: partner.vehicle_type ?? null,
+    vehicle_number: partner.vehicle_number ?? null,
+    current_lat: partner.current_lat ?? null,
+    current_lng: partner.current_lng ?? null,
+    last_seen_at: partner.last_seen_at ?? null,
+    rating: partner.rating ?? null,
+    created_at: partner.created_at ?? null,
+  };
+}
+
+function toNumber(val: number | string | null | undefined): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val === 'string') {
+    const parsed = Number(val);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function formatIsoDate(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatDutyDuration(totalMinutes: number): string {
+  const mins = Math.max(0, Math.round(totalMinutes));
+  const days = Math.floor(mins / (24 * 60));
+  const hours = Math.floor((mins % (24 * 60)) / 60);
+  const remMins = mins % 60;
+
+  if (days > 0) {
+    const parts = [`${days} ${days === 1 ? 'day' : 'days'}`];
+    if (hours > 0) parts.push(`${hours} ${hours === 1 ? 'hr' : 'hrs'}`);
+    if (remMins > 0) parts.push(`${remMins}m`);
+    return `${parts.join(' ')} on duty`;
+  }
+  if (hours > 0 && remMins > 0) return `${hours}h ${remMins}m on duty`;
+  if (hours > 0) return `${hours}h on duty`;
+  return `${remMins}m on duty`;
+}
+
+function getBucketInfo(
+  isoTimestamp: string,
+  range: 'daily' | 'week' | 'month'
+): { key: string; title: string } {
+  const dt = new Date(isoTimestamp);
+  if (Number.isNaN(dt.getTime())) {
+    return { key: 'unknown', title: 'Unknown Period' };
+  }
+
+  const monthsShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const monthsFull = [
+    'JANUARY',
+    'FEBRUARY',
+    'MARCH',
+    'APRIL',
+    'MAY',
+    'JUNE',
+    'JULY',
+    'AUGUST',
+    'SEPTEMBER',
+    'OCTOBER',
+    'NOVEMBER',
+    'DECEMBER',
+  ];
+  const daysShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  if (range === 'daily') {
+    const key = formatIsoDate(dt);
+    const dayName = daysShort[dt.getUTCDay()];
+    const dayNum = String(dt.getUTCDate()).padStart(2, '0');
+    const mon = monthsShort[dt.getUTCMonth()];
+    return { key, title: `${dayName}, ${dayNum} ${mon}` };
+  }
+
+  if (range === 'week') {
+    // Monday-based week start
+    const day = dt.getUTCDay();
+    const diffToMonday = day === 0 ? -6 : 1 - day;
+    const weekStart = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() + diffToMonday));
+    const weekEnd = new Date(Date.UTC(weekStart.getUTCFullYear(), weekStart.getUTCMonth(), weekStart.getUTCDate() + 6));
+    const key = formatIsoDate(weekStart);
+    const startLabel = `${String(weekStart.getUTCDate()).padStart(2, '0')} ${monthsShort[weekStart.getUTCMonth()]}`;
+    const endLabel = `${String(weekEnd.getUTCDate()).padStart(2, '0')} ${monthsShort[weekEnd.getUTCMonth()]}`;
+    return { key, title: `${startLabel}-${endLabel}` };
+  }
+
+  const year = dt.getUTCFullYear();
+  const monthIdx = dt.getUTCMonth();
+  const key = `${year}-${String(monthIdx + 1).padStart(2, '0')}`;
+  return { key, title: `${monthsFull[monthIdx]} ${year}` };
+}
+
+/**
+ * Calls a Supabase RPC with parameter-name fallback only when PostgREST reports
+ * PGRST202 (function signature mismatch), supporting both p_* prefixed and plain SQL param names.
+ */
+async function callRpcWithParamFallback(
+  client: SupabaseClient,
+  fnName: string,
+  primaryParams: Record<string, unknown>,
+  fallbackParams?: Record<string, unknown>
+) {
+  const first = await client.rpc(fnName, primaryParams);
+  if (first.error && first.error.code === 'PGRST202' && fallbackParams) {
+    return client.rpc(fnName, fallbackParams);
+  }
+  return first;
+}
+
+/**
+ * Queries a table filtered by rider ownership column, supporting both `rider_id` and `delivery_partner_id`
+ * if PostgreSQL returns 42703 (undefined_column).
+ */
+async function queryByRiderColumn<T>(
+  client: SupabaseClient,
+  table: string,
+  riderId: string,
+  buildQuery: (q: ReturnType<SupabaseClient['from']>, ownerCol: 'rider_id' | 'delivery_partner_id') => PromiseLike<{
+    data: T[] | null;
+    error: { code?: string; message?: string } | null;
+  }>
+): Promise<{ data: T[]; error: { code?: string; message?: string } | null; ownerCol: 'rider_id' | 'delivery_partner_id' }> {
+  const primary = await buildQuery(client.from(table), 'rider_id');
+  if (primary.error && primary.error.code === '42703') {
+    const fallback = await buildQuery(client.from(table), 'delivery_partner_id');
+    return {
+      data: fallback.data ?? [],
+      error: fallback.error,
+      ownerCol: 'delivery_partner_id',
+    };
+  }
+  return {
+    data: primary.data ?? [],
+    error: primary.error,
+    ownerCol: 'rider_id',
+  };
+}
+
+/**
+ * Finds an existing Supabase auth user by phone or synthetic email when sharing
+ * the Supabase auth.users pool with the SmartRun customer app.
+ */
+async function findExistingSupabaseAuthUser(
+  supabaseAdmin: SupabaseClient,
+  phoneVariants: string[],
+  syntheticEmail: string
+): Promise<{ id: string; email?: string | null } | null> {
+  const variantSet = new Set(phoneVariants.map((p) => p.replace(/\D/g, '')));
+  const targetEmail = syntheticEmail.toLowerCase();
+
+  for (let page = 1; page <= 10; page++) {
+    const { data, error } = await supabaseAdmin.auth.admin.listUsers({
+      page,
+      perPage: 200,
+    });
+    if (error || !data?.users?.length) break;
+
+    const match = data.users.find((u) => {
+      const uPhoneDigits = (u.phone || '').replace(/\D/g, '');
+      const uEmail = (u.email || '').toLowerCase();
+      return (uPhoneDigits && variantSet.has(uPhoneDigits)) || uEmail === targetEmail;
+    });
+
+    if (match) {
+      return { id: match.id, email: match.email };
+    }
+
+    if (data.users.length < 200) break;
+  }
+
+  return null;
+}
+
+/**
+ * Derives a deterministic high-entropy initial password using SESSION_SECRET
+ * for newly created Supabase auth users (never logged, never returned to clients).
+ */
+function deriveInitialAuthPassword(partnerId: string): string {
+  const { sessionSecret } = getServerEnv();
+  return crypto
+    .createHmac('sha256', sessionSecret)
+    .update(`smartrun-rider-auth:${partnerId}`)
+    .digest('base64url');
+}
+
+function isWrongOtpError(errorMessage: string | undefined): boolean {
+  if (!errorMessage) return false;
+  const lower = errorMessage.toLowerCase();
+  return (
+    lower.includes('otp') ||
+    lower.includes('invalid code') ||
+    lower.includes('incorrect code') ||
+    lower.includes('mismatch') ||
+    lower.includes('wrong pin')
+  );
+}
+
+export function createApiRouter(): Router {
+  const router = Router();
+
+  // Global /api rate limiter (120 requests per minute per IP)
+  const apiRateLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: {
+      success: false,
+      error: 'Too many requests. Please slow down and try again shortly.',
+    },
+  });
+
+  // Stricter rate limiter for login endpoint (15 attempts per 15 minutes per IP)
+  const authRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 15,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: {
+      success: false,
+      error: 'Too many login attempts. Please try again later.',
+    },
+  });
+
+  router.use(apiRateLimiter);
+
+  // =========================================================================
+  // 1. AUTH: POST /api/auth/login
+  // Firebase Phone OTP ID token -> verify with firebase-admin -> match delivery_partners
+  // -> create/link Supabase auth_user_id -> return Supabase session
+  // =========================================================================
+  router.post('/auth/login', authRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = loginBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid login payload',
+          details: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      let decoded;
+      try {
+        decoded = await verifyFirebaseIdToken(parsed.data.idToken);
+      } catch (err) {
+        if (err instanceof ConfigError) {
+          throw err;
+        }
+        logger.warn('Firebase ID token verification failed', {
+          reason: err instanceof Error ? err.message : 'invalid_token',
+        });
+        res.status(401).json({
+          success: false,
+          error: 'Invalid or expired Firebase authentication token',
+        });
+        return;
+      }
+
+      const rawPhone = decoded.phone_number;
+      if (!rawPhone) {
+        res.status(400).json({
+          success: false,
+          error: 'Phone number claim missing from Firebase token',
+        });
+        return;
+      }
+
+      const { e164, variants } = normalizePhoneVariants(rawPhone);
+      const masked = maskPhone(e164);
+
+      const supabaseAdmin = getSupabaseAdmin();
+      const { data: partners, error: partnerLookupError } = await supabaseAdmin
+        .from('delivery_partners')
+        .select('*')
+        .in('phone', variants)
+        .limit(2);
+
+      if (partnerLookupError) {
+        logger.error('Database error looking up delivery_partners', {
+          phone: masked,
+          code: partnerLookupError.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to verify rider registration',
+        });
+        return;
+      }
+
+      const partner = (partners?.[0] as DeliveryPartnerRow | undefined) ?? null;
+
+      if (!partner || partner.is_active === false) {
+        logger.warn('Blocked login for unregistered or inactive rider', {
+          phone: masked,
+          found: Boolean(partner),
+          isActive: partner?.is_active ?? false,
+        });
+        res.status(403).json({
+          success: false,
+          error: 'Not registered, contact support',
+        });
+        return;
+      }
+
+      let authUserId = partner.auth_user_id;
+      const syntheticEmail = `rider_${partner.id}@rider.smartrun.internal`;
+      let sessionEmail = (partner.email || '').trim().toLowerCase() || syntheticEmail;
+
+      if (!authUserId) {
+        // Create Supabase Auth user (same admin pattern as customer app's phone-login-session)
+        const { data: created, error: createError } = await supabaseAdmin.auth.admin.createUser({
+          phone: e164,
+          email: sessionEmail,
+          phone_confirm: true,
+          email_confirm: true,
+          password: deriveInitialAuthPassword(partner.id),
+          user_metadata: {
+            role: 'rider',
+            partner_id: partner.id,
+            firebase_uid: decoded.uid,
+          },
+          app_metadata: {
+            role: 'rider',
+            partner_id: partner.id,
+          },
+        });
+
+        if (createError) {
+          // Shared Supabase project: phone/email may already exist from SmartRun customer app
+          const existing = await findExistingSupabaseAuthUser(supabaseAdmin, variants, sessionEmail);
+          if (!existing) {
+            logger.error('Failed to provision Supabase auth user for rider', {
+              partnerId: partner.id,
+              phone: masked,
+              code: createError.status,
+            });
+            res.status(500).json({
+              success: false,
+              error: 'Unable to create rider authentication session',
+            });
+            return;
+          }
+          authUserId = existing.id;
+          if (existing.email) {
+            sessionEmail = existing.email;
+          }
+        } else if (created.user) {
+          authUserId = created.user.id;
+          sessionEmail = created.user.email || sessionEmail;
+        }
+
+        if (!authUserId) {
+          res.status(500).json({
+            success: false,
+            error: 'Unable to link rider authentication account',
+          });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const { error: updateLinkError } = await supabaseAdmin
+          .from('delivery_partners')
+          .update({
+            auth_user_id: authUserId,
+            last_seen_at: nowIso,
+          })
+          .eq('id', partner.id);
+
+        if (updateLinkError) {
+          logger.error('Failed to persist auth_user_id on delivery_partners', {
+            partnerId: partner.id,
+            code: updateLinkError.code,
+          });
+          res.status(500).json({
+            success: false,
+            error: 'Failed to link rider account',
+          });
+          return;
+        }
+
+        partner.auth_user_id = authUserId;
+        partner.last_seen_at = nowIso;
+      } else {
+        // Load existing auth user to confirm email for magic-link session minting
+        const { data: existingAuth, error: getAuthError } = await supabaseAdmin.auth.admin.getUserById(authUserId);
+        if (getAuthError || !existingAuth?.user) {
+          logger.error('Linked auth_user_id not found in Supabase Auth', {
+            partnerId: partner.id,
+            authUserId,
+          });
+          res.status(500).json({
+            success: false,
+            error: 'Linked authentication account is unavailable',
+          });
+          return;
+        }
+
+        if (existingAuth.user.email) {
+          sessionEmail = existingAuth.user.email;
+        } else {
+          // Attach synthetic internal email so generateLink can mint a session without touching password
+          await supabaseAdmin.auth.admin.updateUserById(authUserId, {
+            email: syntheticEmail,
+            email_confirm: true,
+          });
+          sessionEmail = syntheticEmail;
+        }
+
+        await supabaseAdmin
+          .from('delivery_partners')
+          .update({ last_seen_at: new Date().toISOString() })
+          .eq('id', partner.id);
+      }
+
+      // Mint a real Supabase Auth session (access_token + refresh_token) via admin generateLink + verifyOtp
+      const { data: linkData, error: linkError } = await supabaseAdmin.auth.admin.generateLink({
+        type: 'magiclink',
+        email: sessionEmail,
+      });
+
+      const hashedToken = linkData?.properties?.hashed_token;
+      if (linkError || !hashedToken) {
+        logger.error('Failed to generate Supabase session link for rider', {
+          partnerId: partner.id,
+          code: linkError?.status,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to initialize rider session',
+        });
+        return;
+      }
+
+      const anonClient = createSupabaseAnonClient();
+      const { data: sessionData, error: verifyError } = await anonClient.auth.verifyOtp({
+        token_hash: hashedToken,
+        type: 'magiclink',
+      });
+
+      if (verifyError || !sessionData?.session) {
+        logger.error('Failed to verify Supabase session token for rider', {
+          partnerId: partner.id,
+          code: verifyError?.status,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to create rider session',
+        });
+        return;
+      }
+
+      logger.info('Rider logged in successfully', {
+        partnerId: partner.id,
+        phone: masked,
+      });
+
+      res.status(200).json({
+        success: true,
+        session: {
+          access_token: sessionData.session.access_token,
+          refresh_token: sessionData.session.refresh_token,
+          expires_in: sessionData.session.expires_in,
+          expires_at: sessionData.session.expires_at,
+          token_type: sessionData.session.token_type,
+        },
+        user: {
+          id: sessionData.user?.id ?? authUserId,
+          phone: partner.phone,
+        },
+        partner: toSanitizedProfile(partner),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 2. PARTNER PROFILE: GET /api/partner/me
+  // =========================================================================
+  router.get('/partner/me', requireRider, (req: Request, res: Response) => {
+    const rider = req.rider!;
+    res.status(200).json({
+      success: true,
+      partner: toSanitizedProfile(rider),
+      kyc_status: rider.kyc_status,
+    });
+  });
+
+  // =========================================================================
+  // 3. ONLINE/OFFLINE STATUS: PUT /api/partner/status
+  // Blocks going online unless kyc_status === 'verified'
+  // =========================================================================
+  router.put('/partner/status', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = partnerStatusBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid status payload',
+          details: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      const rider = req.rider!;
+      const { isOnline } = parsed.data;
+
+      if (isOnline && rider.kyc_status !== 'verified') {
+        res.status(403).json({
+          success: false,
+          error: 'KYC verification is required before going online',
+          kyc_status: rider.kyc_status,
+        });
+        return;
+      }
+
+      const updatedAt = new Date().toISOString();
+      const supabaseAdmin = getSupabaseAdmin();
+
+      const { error } = await supabaseAdmin
+        .from('delivery_partners')
+        .update({
+          is_online: isOnline,
+          last_seen_at: updatedAt,
+        })
+        .eq('id', rider.id);
+
+      if (error) {
+        logger.error('Failed to update delivery_partners online status', {
+          partnerId: rider.id,
+          code: error.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to update partner status',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        partnerId: rider.id,
+        isOnline,
+        updatedAt,
+        message: isOnline
+          ? 'Partner status is now Online. Ready to receive orders.'
+          : 'Partner status is now Offline.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 4. RIDER ORDERS: GET /api/orders
+  // Calls RPC rider_my_deliveries AS THE RIDER (user-scoped JWT client)
+  // =========================================================================
+  router.get('/orders', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const supabaseUser = req.supabaseUser!;
+      const { data, error } = await supabaseUser.rpc('rider_my_deliveries');
+
+      if (error) {
+        logger.error('RPC rider_my_deliveries failed', {
+          partnerId: req.rider!.id,
+          code: error.code,
+        });
+        res.status(502).json({
+          success: false,
+          error: 'Failed to fetch assigned deliveries',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        orders: Array.isArray(data) ? data : [],
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 5. MARK PICKED UP: PATCH /api/orders/:id/status
+  // Body: { status: 'picked_up' } -> RPC rider_mark_picked_up as the rider
+  // =========================================================================
+  router.patch('/orders/:id/status', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const paramParsed = orderIdParamSchema.safeParse(req.params);
+      if (!paramParsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid order id',
+          details: formatZodError(paramParsed.error),
+        });
+        return;
+      }
+
+      const bodyParsed = orderStatusBodySchema.safeParse(req.body);
+      if (!bodyParsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid status payload. Only status "picked_up" is allowed on this endpoint.',
+          details: formatZodError(bodyParsed.error),
+        });
+        return;
+      }
+
+      const deliveryId = paramParsed.data.id;
+      const supabaseUser = req.supabaseUser!;
+
+      const { data, error } = await callRpcWithParamFallback(
+        supabaseUser,
+        'rider_mark_picked_up',
+        { p_delivery_id: deliveryId },
+        { delivery_id: deliveryId }
+      );
+
+      if (error) {
+        const lowerMsg = (error.message || '').toLowerCase();
+        const statusCode =
+          lowerMsg.includes('not found') || lowerMsg.includes('not assigned')
+            ? 404
+            : lowerMsg.includes('forbidden') || lowerMsg.includes('unauthorized')
+              ? 403
+              : 400;
+        logger.warn('RPC rider_mark_picked_up rejected', {
+          partnerId: req.rider!.id,
+          deliveryId,
+          code: error.code,
+        });
+        res.status(statusCode).json({
+          success: false,
+          error: error.message || 'Could not mark order as picked up',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        orderId: deliveryId,
+        status: 'picked_up',
+        updatedAt: new Date().toISOString(),
+        data: data ?? null,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 6. COMPLETE DELIVERY WITH OTP: POST /api/orders/:id/deliver
+  // Body: { otp } -> RPC rider_complete_delivery as the rider
+  // Enforces max 5 wrong OTP tries per delivery with in-flight concurrency lock
+  // =========================================================================
+  router.post('/orders/:id/deliver', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const paramParsed = orderIdParamSchema.safeParse(req.params);
+      if (!paramParsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid order id',
+          details: formatZodError(paramParsed.error),
+        });
+        return;
+      }
+
+      const bodyParsed = deliverOrderBodySchema.safeParse(req.body);
+      if (!bodyParsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid OTP payload',
+          details: formatZodError(bodyParsed.error),
+        });
+        return;
+      }
+
+      const riderId = req.rider!.id;
+      const deliveryId = paramParsed.data.id;
+      const { otp } = bodyParsed.data;
+
+      const lockState = otpAttemptGuard.isLocked(riderId, deliveryId);
+      if (lockState.locked) {
+        res.status(429).json({
+          success: false,
+          error: `Maximum ${MAX_WRONG_OTP_ATTEMPTS} wrong OTP attempts reached for this delivery. Contact support.`,
+          attemptsRemaining: 0,
+        });
+        return;
+      }
+
+      if (!otpAttemptGuard.acquireInFlight(riderId, deliveryId)) {
+        res.status(409).json({
+          success: false,
+          error: 'OTP verification already in progress for this delivery',
+        });
+        return;
+      }
+
+      try {
+        const supabaseUser = req.supabaseUser!;
+        const { data, error } = await callRpcWithParamFallback(
+          supabaseUser,
+          'rider_complete_delivery',
+          { p_delivery_id: deliveryId, p_otp: otp },
+          { delivery_id: deliveryId, otp }
+        );
+
+        const rpcReturnedFailure =
+          data === false ||
+          (data && typeof data === 'object' && 'success' in data && (data as { success?: boolean }).success === false);
+
+        if (error || rpcReturnedFailure) {
+          const failureMsg =
+            error?.message ||
+            (data && typeof data === 'object' && 'error' in data ? String((data as { error?: unknown }).error) : '') ||
+            'Invalid OTP';
+
+          if (rpcReturnedFailure || isWrongOtpError(failureMsg)) {
+            const failResult = otpAttemptGuard.recordFailure(riderId, deliveryId);
+            logger.warn('Failed delivery OTP attempt', {
+              partnerId: riderId,
+              deliveryId,
+              attempts: failResult.attempts,
+              locked: failResult.locked,
+            });
+
+            if (failResult.locked) {
+              res.status(429).json({
+                success: false,
+                error: `Maximum ${MAX_WRONG_OTP_ATTEMPTS} wrong OTP attempts reached for this delivery. Contact support.`,
+                attemptsRemaining: 0,
+              });
+              return;
+            }
+
+            res.status(400).json({
+              success: false,
+              error: 'Incorrect delivery OTP',
+              attemptsRemaining: failResult.remaining,
+            });
+            return;
+          }
+
+          const lowerMsg = failureMsg.toLowerCase();
+          const statusCode =
+            lowerMsg.includes('not found') || lowerMsg.includes('not assigned')
+              ? 404
+              : lowerMsg.includes('forbidden')
+                ? 403
+                : 400;
+
+          res.status(statusCode).json({
+            success: false,
+            error: failureMsg,
+          });
+          return;
+        }
+
+        otpAttemptGuard.clear(riderId, deliveryId);
+
+        res.status(200).json({
+          success: true,
+          orderId: deliveryId,
+          status: 'delivered',
+          updatedAt: new Date().toISOString(),
+          data: data ?? null,
+        });
+      } finally {
+        otpAttemptGuard.releaseInFlight(riderId, deliveryId);
+      }
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 7. LOCATION TELEMETRY: POST /api/location
+  // Body: { lat, lng, accuracy, speed, deliveryId? }
+  // Reject if offline. Max 1 call per 3s per rider.
+  // Inserts into rider_location_history AND updates delivery_partners & deliveries (owned by rider).
+  // =========================================================================
+  router.post('/location', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const rider = req.rider!;
+
+      if (!rider.is_online) {
+        res.status(403).json({
+          success: false,
+          error: 'Rider must be online to send location updates',
+        });
+        return;
+      }
+
+      const parsed = locationBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid location payload',
+          details: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      const throttle = locationThrottleGuard.tryConsume(rider.id);
+      if (!throttle.allowed) {
+        const retrySeconds = Math.max(1, Math.ceil(throttle.retryAfterMs / 1000));
+        res.setHeader('Retry-After', String(retrySeconds));
+        res.status(429).json({
+          success: false,
+          error: 'Location update rate limit exceeded. Max 1 call per 3 seconds.',
+          retryAfterMs: throttle.retryAfterMs,
+        });
+        return;
+      }
+
+      const { lat, lng, accuracy, speed, deliveryId } = parsed.data;
+      const nowIso = new Date().toISOString();
+      const supabaseAdmin = getSupabaseAdmin();
+
+      // 1. Insert into rider_location_history
+      let historyInsert = await supabaseAdmin.from('rider_location_history').insert({
+        rider_id: rider.id,
+        delivery_id: deliveryId ?? null,
+        lat,
+        lng,
+        accuracy,
+        speed,
+        recorded_at: nowIso,
+      });
+
+      if (historyInsert.error && historyInsert.error.code === '42703') {
+        historyInsert = await supabaseAdmin.from('rider_location_history').insert({
+          delivery_partner_id: rider.id,
+          delivery_id: deliveryId ?? null,
+          lat,
+          lng,
+          accuracy,
+          speed,
+          recorded_at: nowIso,
+        });
+      }
+
+      if (historyInsert.error) {
+        logger.error('Failed to insert rider_location_history', {
+          partnerId: rider.id,
+          code: historyInsert.error.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to record location history',
+        });
+        return;
+      }
+
+      // 2. Update delivery_partners.current_lat / current_lng & last_seen_at
+      const partnerUpdate = await supabaseAdmin
+        .from('delivery_partners')
+        .update({
+          current_lat: lat,
+          current_lng: lng,
+          last_seen_at: nowIso,
+        })
+        .eq('id', rider.id);
+
+      if (partnerUpdate.error) {
+        logger.error('Failed to update delivery_partners coordinates', {
+          partnerId: rider.id,
+          code: partnerUpdate.error.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to update partner location',
+        });
+        return;
+      }
+
+      // 3. Optionally update deliveries.current_lat / current_lng (strictly scoped to rider ownership)
+      let deliveryUpdated = false;
+      if (deliveryId) {
+        let deliveryRes = await supabaseAdmin
+          .from('deliveries')
+          .update({
+            current_lat: lat,
+            current_lng: lng,
+            updated_at: nowIso,
+          })
+          .eq('id', deliveryId)
+          .eq('delivery_partner_id', rider.id)
+          .select('id');
+
+        if (deliveryRes.error && deliveryRes.error.code === '42703') {
+          deliveryRes = await supabaseAdmin
+            .from('deliveries')
+            .update({
+              current_lat: lat,
+              current_lng: lng,
+              updated_at: nowIso,
+            })
+            .eq('id', deliveryId)
+            .eq('rider_id', rider.id)
+            .select('id');
+        }
+
+        if (deliveryRes.error) {
+          logger.error('Failed to update deliveries coordinates', {
+            partnerId: rider.id,
+            deliveryId,
+            code: deliveryRes.error.code,
+          });
+          res.status(500).json({
+            success: false,
+            error: 'Failed to update delivery location',
+          });
+          return;
+        }
+
+        if (!deliveryRes.data || deliveryRes.data.length === 0) {
+          res.status(404).json({
+            success: false,
+            error: 'Delivery not found or not assigned to this rider',
+          });
+          return;
+        }
+
+        deliveryUpdated = true;
+      }
+
+      res.status(200).json({
+        success: true,
+        lat,
+        lng,
+        accuracy,
+        speed,
+        deliveryUpdated,
+        updatedAt: nowIso,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 8. EARNINGS AGGREGATION: GET /api/earnings?range=daily|week|month
+  // =========================================================================
+  router.get('/earnings', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = earningsQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid range parameter. Expected daily, week, or month.',
+          details: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      const { range } = parsed.data;
+      const rider = req.rider!;
+      const now = new Date();
+      const lookbackDays = range === 'daily' ? 14 : range === 'week' ? 56 : 180;
+      const sinceIso = new Date(now.getTime() - lookbackDays * 24 * 60 * 60 * 1000).toISOString();
+
+      const supabaseAdmin = getSupabaseAdmin();
+      const { data: rows, error } = await queryByRiderColumn<RiderEarningRow>(
+        supabaseAdmin,
+        'rider_earnings',
+        rider.id,
+        (table, ownerCol) =>
+          table
+            .select('*')
+            .eq(ownerCol, rider.id)
+            .gte('created_at', sinceIso)
+            .order('created_at', { ascending: false })
+            .limit(1000)
+      );
+
+      if (error) {
+        logger.error('Failed to query rider_earnings', {
+          partnerId: rider.id,
+          range,
+          code: error.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to load earnings data',
+        });
+        return;
+      }
+
+      interface BucketAcc {
+        id: string;
+        title: string;
+        amount: number;
+        basePay: number;
+        surgePay: number;
+        tips: number;
+        incentive: number;
+        adjustments: number;
+        ordersCount: number;
+        dutyMinutes: number;
+      }
+
+      const buckets = new Map<string, BucketAcc>();
+      let grandTotal = 0;
+      let grandBase = 0;
+      let grandSurge = 0;
+      let grandTips = 0;
+      let grandIncentive = 0;
+      let grandAdjustments = 0;
+      let grandOrders = 0;
+      let grandDutyMinutes = 0;
+
+      for (const row of rows) {
+        const ts = row.earned_at || row.created_at || now.toISOString();
+        const { key, title } = getBucketInfo(ts, range);
+
+        const basePay = toNumber(row.base_pay);
+        const surgePay = toNumber(row.surge_pay);
+        const tips = toNumber(row.tips ?? row.tip);
+        const incentive = toNumber(row.incentive);
+        const adjustments = toNumber(row.adjustments);
+        const explicitAmount = row.total_amount ?? row.amount;
+        const amount =
+          explicitAmount !== null && explicitAmount !== undefined
+            ? toNumber(explicitAmount)
+            : basePay + surgePay + tips + incentive + adjustments;
+        const dutyMinutes = toNumber(row.duty_minutes);
+
+        const existing = buckets.get(key) ?? {
+          id: `${range}-${key}`,
+          title,
+          amount: 0,
+          basePay: 0,
+          surgePay: 0,
+          tips: 0,
+          incentive: 0,
+          adjustments: 0,
+          ordersCount: 0,
+          dutyMinutes: 0,
+        };
+
+        existing.amount += amount;
+        existing.basePay += basePay;
+        existing.surgePay += surgePay;
+        existing.tips += tips;
+        existing.incentive += incentive;
+        existing.adjustments += adjustments;
+        existing.ordersCount += 1;
+        existing.dutyMinutes += dutyMinutes;
+        buckets.set(key, existing);
+
+        grandTotal += amount;
+        grandBase += basePay;
+        grandSurge += surgePay;
+        grandTips += tips;
+        grandIncentive += incentive;
+        grandAdjustments += adjustments;
+        grandOrders += 1;
+        grandDutyMinutes += dutyMinutes;
+      }
+
+      const items = Array.from(buckets.entries())
+        .sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0))
+        .map(([, b]) => {
+          const dutyHours = formatDutyDuration(b.dutyMinutes);
+          const subtitle = `• ${dutyHours.replace(/ on duty$/i, '').toUpperCase()} • ${b.ordersCount} ORDERS`;
+          return {
+            id: b.id,
+            title: b.title,
+            subtitle,
+            amount: Math.round(b.amount * 100) / 100,
+            basePay: Math.round(b.basePay * 100) / 100,
+            surgePay: Math.round(b.surgePay * 100) / 100,
+            tips: Math.round(b.tips * 100) / 100,
+            incentive: Math.round(b.incentive * 100) / 100,
+            adjustments: Math.round(b.adjustments * 100) / 100,
+            ordersCount: b.ordersCount,
+            dutyHours,
+          };
+        });
+
+      res.status(200).json({
+        success: true,
+        range,
+        summary: {
+          totalAmount: Math.round(grandTotal * 100) / 100,
+          basePay: Math.round(grandBase * 100) / 100,
+          surgePay: Math.round(grandSurge * 100) / 100,
+          tips: Math.round(grandTips * 100) / 100,
+          incentive: Math.round(grandIncentive * 100) / 100,
+          adjustments: Math.round(grandAdjustments * 100) / 100,
+          ordersCount: grandOrders,
+          dutyHours: formatDutyDuration(grandDutyMinutes),
+        },
+        items,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 9. PAYOUT HISTORY: GET /api/payouts
+  // =========================================================================
+  router.get('/payouts', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const rider = req.rider!;
+      const supabaseAdmin = getSupabaseAdmin();
+
+      const { data: payouts, error } = await queryByRiderColumn<RiderPayoutRow>(
+        supabaseAdmin,
+        'rider_payouts',
+        rider.id,
+        (table, ownerCol) =>
+          table
+            .select('*')
+            .eq(ownerCol, rider.id)
+            .order('created_at', { ascending: false })
+            .limit(100)
+      );
+
+      if (error) {
+        logger.error('Failed to query rider_payouts', {
+          partnerId: rider.id,
+          code: error.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to load payout history',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        payouts: payouts.map((p) => ({
+          id: p.id,
+          amount: toNumber(p.amount),
+          status: p.status,
+          periodStart: p.period_start ?? null,
+          periodEnd: p.period_end ?? null,
+          referenceId: p.reference_id ?? p.utr ?? null,
+          paidAt: p.paid_at ?? null,
+          createdAt: p.created_at ?? null,
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 10. SHIFTS: GET /api/shifts?from=&to=
+  // =========================================================================
+  router.get('/shifts', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = shiftsQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid shifts date range query',
+          details: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      const today = new Date();
+      const defaultFrom = formatIsoDate(today);
+      const defaultToDate = new Date(today.getTime() + 4 * 24 * 60 * 60 * 1000);
+      const from = parsed.data.from || defaultFrom;
+      const to = parsed.data.to || formatIsoDate(defaultToDate);
+
+      const rider = req.rider!;
+      const supabaseAdmin = getSupabaseAdmin();
+
+      const { data: shifts, error } = await queryByRiderColumn<RiderShiftRow>(
+        supabaseAdmin,
+        'rider_shifts',
+        rider.id,
+        (table, ownerCol) =>
+          table
+            .select('*')
+            .eq(ownerCol, rider.id)
+            .gte('shift_date', from)
+            .lte('shift_date', to)
+            .order('shift_date', { ascending: true })
+      );
+
+      if (error) {
+        logger.error('Failed to query rider_shifts', {
+          partnerId: rider.id,
+          code: error.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to load shifts',
+        });
+        return;
+      }
+
+      const bookedSlotsByDate: Record<string, string[]> = {};
+      for (const row of shifts) {
+        if (row.status === 'cancelled') continue;
+        if (!bookedSlotsByDate[row.shift_date]) {
+          bookedSlotsByDate[row.shift_date] = [];
+        }
+        if (!bookedSlotsByDate[row.shift_date].includes(row.slot_id)) {
+          bookedSlotsByDate[row.shift_date].push(row.slot_id);
+        }
+      }
+
+      res.status(200).json({
+        success: true,
+        from,
+        to,
+        shifts,
+        bookedSlotsByDate,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 11. SHIFT BOOKING: PUT /api/shifts/book
+  // Body: { dateId, slotId, action: 'book' | 'cancel' }
+  // Matches API_CONTRACTS.md
+  // =========================================================================
+  router.put('/shifts/book', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = shiftBookBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid shift booking payload',
+          details: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      const { dateId, slotId, action } = parsed.data;
+      const todayIso = formatIsoDate(new Date());
+
+      if (action === 'book' && dateId < todayIso) {
+        res.status(400).json({
+          success: false,
+          error: 'Cannot book shift slots for past dates',
+        });
+        return;
+      }
+
+      const rider = req.rider!;
+      const nowIso = new Date().toISOString();
+      const supabaseAdmin = getSupabaseAdmin();
+
+      // Determine active ownership column & existing shifts for dateId
+      const existingQuery = await queryByRiderColumn<RiderShiftRow>(
+        supabaseAdmin,
+        'rider_shifts',
+        rider.id,
+        (table, ownerCol) =>
+          table
+            .select('*')
+            .eq(ownerCol, rider.id)
+            .eq('shift_date', dateId)
+      );
+
+      if (existingQuery.error) {
+        logger.error('Failed to check existing rider_shifts', {
+          partnerId: rider.id,
+          dateId,
+          code: existingQuery.error.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to process shift booking',
+        });
+        return;
+      }
+
+      const ownerCol = existingQuery.ownerCol;
+      const existingRow = existingQuery.data.find((s) => s.slot_id === slotId);
+
+      if (action === 'book') {
+        if (existingRow) {
+          if (existingRow.status !== 'booked') {
+            const { error: updateErr } = await supabaseAdmin
+              .from('rider_shifts')
+              .update({ status: 'booked', updated_at: nowIso })
+              .eq(ownerCol, rider.id)
+              .eq('shift_date', dateId)
+              .eq('slot_id', slotId);
+
+            if (updateErr) {
+              logger.error('Failed to re-book shift slot', {
+                partnerId: rider.id,
+                dateId,
+                slotId,
+                code: updateErr.code,
+              });
+              res.status(500).json({
+                success: false,
+                error: 'Failed to book shift slot',
+              });
+              return;
+            }
+          }
+        } else {
+          const { error: insertErr } = await supabaseAdmin.from('rider_shifts').insert({
+            [ownerCol]: rider.id,
+            shift_date: dateId,
+            slot_id: slotId,
+            status: 'booked',
+            updated_at: nowIso,
+          });
+
+          if (insertErr && insertErr.code !== '23505') {
+            logger.error('Failed to insert shift slot booking', {
+              partnerId: rider.id,
+              dateId,
+              slotId,
+              code: insertErr.code,
+            });
+            res.status(500).json({
+              success: false,
+              error: 'Failed to book shift slot',
+            });
+            return;
+          }
+        }
+      } else {
+        // action === 'cancel'
+        const { error: cancelErr } = await supabaseAdmin
+          .from('rider_shifts')
+          .update({ status: 'cancelled', updated_at: nowIso })
+          .eq(ownerCol, rider.id)
+          .eq('shift_date', dateId)
+          .eq('slot_id', slotId);
+
+        if (cancelErr) {
+          logger.error('Failed to cancel shift slot', {
+            partnerId: rider.id,
+            dateId,
+            slotId,
+            code: cancelErr.code,
+          });
+          res.status(500).json({
+            success: false,
+            error: 'Failed to cancel shift slot',
+          });
+          return;
+        }
+      }
+
+      // Reload authoritative booked slot IDs for this date
+      const refreshed = await supabaseAdmin
+        .from('rider_shifts')
+        .select('slot_id, status')
+        .eq(ownerCol, rider.id)
+        .eq('shift_date', dateId);
+
+      const bookedSlotIds = (refreshed.data ?? [])
+        .filter((r) => r.status !== 'cancelled')
+        .map((r) => String(r.slot_id));
+
+      res.status(200).json({
+        success: true,
+        dateId,
+        bookedSlotIds,
+        updatedAt: nowIso,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Catch-all JSON 404 for unknown /api/* routes
+  router.use((_req: Request, res: Response) => {
+    res.status(404).json({
+      success: false,
+      error: 'API endpoint not found',
+    });
+  });
+
+  return router;
+}

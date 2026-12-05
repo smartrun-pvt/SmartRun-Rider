@@ -42,3 +42,27 @@
   1. Zero external network dependencies: All sunrise, noon sun, and night sundown backgrounds are self-contained vector SVGs with embedded gradients and CSS blur filters.
   2. Multi-layer contrast protection: Container uses an atmospheric white veil (`bg-white/40`), and slot buttons use `bg-white/90 backdrop-blur-xs` with dark slate typography (`text-slate-900`), delivering a 10:1+ contrast ratio.
   3. Booking state integrity: Date-isolated persistence in `bookedSlotsByDate[dateId]` prevents cross-date slot state contamination.
+
+### VULN-006: Delivery OTP Brute-Force & Concurrent Race-Condition Bypass
+- **Attack Vector:** Attacker fires 20 simultaneous `POST /api/orders/:id/deliver` requests guessing 4-digit delivery OTPs to prematurely mark an order delivered.
+- **Risk:** Unauthorized order completion, fraud payouts, and customer disputes.
+- **Defense Implemented:**
+  1. Strict `otpAttemptGuard` enforces max 5 failed OTP attempts per `(riderId, deliveryId)` before locking with `429`.
+  2. Per-delivery in-flight concurrency lock (`acquireInFlight` / `releaseInFlight`) blocks parallel race-condition attempts with `409`.
+  3. RPC `rider_complete_delivery` executes strictly with the rider's own Supabase JWT (`req.supabaseUser`), preserving DB-level ownership checks.
+
+### VULN-007: Unverified KYC Rider Going Online & Offline Location Spoofing/Flooding
+- **Attack Vector:** Rider with `kyc_status='pending'` or `'rejected'` sends `PUT /api/partner/status { isOnline: true }`, or floods `POST /api/location` while offline or at 50 req/sec, or passes another rider's `deliveryId` (IDOR).
+- **Risk:** Unverified riders accepting deliveries, database write exhaustion in `rider_location_history`, and hijacking live customer tracking maps for other deliveries.
+- **Defense Implemented:**
+  1. `PUT /api/partner/status` strictly blocks `isOnline: true` unless `req.rider.kyc_status === 'verified'` (`403`).
+  2. `POST /api/location` rejects offline riders (`403`), enforces `locationThrottleGuard` (max 1 call per 3s per rider, returning `429` + `Retry-After`), validates coordinate bounds (`-90..90`, `-180..180`) with Zod, and scopes `deliveries` updates to `.eq('id', deliveryId).eq('delivery_partner_id', rider.id)`.
+
+### VULN-008: Raw Phone PII Leakage in Cloud Run Logs & Service Role Key Exposure
+- **Attack Vector:** Logging `req.body`, phone numbers, OTPs, or Firebase tokens into Cloud Logging, or bundling `SUPABASE_SERVICE_ROLE_KEY` / `FIREBASE_SERVICE_ACCOUNT` into Vite client assets.
+- **Risk:** Regulatory PII leakage and full database compromise.
+- **Defense Implemented:**
+  1. All backend logs pass through `src/lib/logger.ts` which automatically masks phone numbers (`maskPhone`) and redacts tokens/OTPs/secrets.
+  2. `SUPABASE_SERVICE_ROLE_KEY`, `SESSION_SECRET`, and `FIREBASE_SERVICE_ACCOUNT` are server-only (`process.env`, no `VITE_` prefix); browser helper `src/lib/supabaseClient.ts` uses only `VITE_SUPABASE_ANON_KEY`.
+  3. Non-wildcard origin-checked CORS on `/api` + `trust proxy` + `express-rate-limit` on all `/api` routes.
+

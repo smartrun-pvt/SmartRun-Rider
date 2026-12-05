@@ -5,28 +5,75 @@
 
 ## 1. Backend cURL Test Suite (Local & Cloud Run)
 
-### A. Health Check Liveness Probe
+### A. Health Check Liveness Probes (`/health` and `/healthz`)
 ```bash
-curl -X GET http://localhost:3000/health \
-  -H "Accept: application/json" -v
+curl -sS -i http://localhost:3000/healthz
 ```
-- **Expected:** Status `200 OK`, JSON body contains `{ "status": "ok" }`.
+- **Expected:** `200 OK` with `{ "status": "ok", "service": "smartrun-partner-app" }`.
 
-### B. Status Update Mutation (Online)
+### B. Firebase Phone OTP Login (Malformed & Unregistered)
 ```bash
-curl -X PUT http://localhost:3000/api/partner/status \
+# Missing/short token -> 400 Zod validation error
+curl -sS -X POST http://localhost:3000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"idToken":"short"}'
+
+# Unregistered or inactive rider -> 403 "Not registered, contact support"
+curl -sS -X POST http://localhost:3000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"idToken":"<valid-firebase-phone-id-token>"}'
+```
+
+### C. Unauthorized Access Rejection (`requireRider`)
+```bash
+curl -sS -i http://localhost:3000/api/partner/me
+```
+- **Expected:** `401 Unauthorized`.
+
+### D. KYC Gate on Going Online (`PUT /api/partner/status`)
+```bash
+# Rider with kyc_status != 'verified' attempting to go online -> 403
+curl -sS -X PUT http://localhost:3000/api/partner/status \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"isOnline": true}'
 ```
-- **Expected:** Status `200 OK` (when API route is mounted in Phase 2).
 
-### C. Order Stage Transition
+### E. Delivery OTP Brute-Force Cap (`POST /api/orders/:id/deliver`)
 ```bash
-curl -X PATCH http://localhost:3000/api/orders/ord-101/status \
-  -H "Content-Type: application/json" \
-  -d '{"status": "ready"}'
+# Send 6 wrong OTP attempts sequentially -> attempts 1..5 return 400, 5th/6th locks with 429
+for i in 1 2 3 4 5 6; do
+  curl -sS -w " [HTTP %{http_code}]\n" -X POST http://localhost:3000/api/orders/del_101/deliver \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"otp":"0000"}'
+done
 ```
-- **Expected:** Status `200 OK`.
+
+### F. Location Throttle (Max 1 Call per 3s) & Offline Guard (`POST /api/location`)
+```bash
+# Two rapid calls within 3s -> 1st succeeds (if online), 2nd returns 429 with Retry-After
+curl -sS -w " [HTTP %{http_code}]\n" -X POST http://localhost:3000/api/location \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"lat":12.9716,"lng":77.5946,"accuracy":5,"speed":4.2}'
+curl -sS -w " [HTTP %{http_code}]\n" -X POST http://localhost:3000/api/location \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"lat":12.9717,"lng":77.5947,"accuracy":5,"speed":4.2}'
+```
+
+### G. Earnings, Payouts, Orders & Shift Booking
+```bash
+curl -sS "http://localhost:3000/api/orders" -H "Authorization: Bearer $TOKEN"
+curl -sS "http://localhost:3000/api/earnings?range=week" -H "Authorization: Bearer $TOKEN"
+curl -sS "http://localhost:3000/api/payouts" -H "Authorization: Bearer $TOKEN"
+curl -sS "http://localhost:3000/api/shifts?from=2026-12-05&to=2026-12-09" -H "Authorization: Bearer $TOKEN"
+curl -sS -X PUT http://localhost:3000/api/shifts/book \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"dateId":"2026-12-05","slotId":"morn-1","action":"book"}'
+```
 
 ---
 

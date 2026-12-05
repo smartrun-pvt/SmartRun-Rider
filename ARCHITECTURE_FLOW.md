@@ -3,79 +3,79 @@
 ```mermaid
 graph TD
     subgraph Client ["Client Layer (React 19 + Tailwind v4 + Motion)"]
-        A["Top Header Shell"]
-        A --> B["Scaled-Down Solid Toggle (Online / Offline)"]
-        A --> C["Customer Care Button (Headphones Icon)"]
-        A --> SUB_NAV["Sub-Navbar: Order Stages (Preparing | Ready | Picked Up)"]
-        
-        D["Main Viewport Canvas"]
-        D --> SWIPE["Touch Gesture Handler (Swipe Left / Right)"]
-        SWIPE --> STAGE_VIEW["Animated Stage Order Cards"]
-        
-        E["Liquid Glass Floating Dock (Bottom)"]
-        E --> F["Order Tab View (Sub-Navbar Visible)"]
-        E --> G["Profile Tab View (Sub-Navbar Hidden)"]
+        UI["Locked Phase 1 UI (src/App.tsx)"]
+        API_CLIENT["Typed API Client (src/lib/apiClient.ts)<br/>In-Memory Bearer Token + AbortController"]
+        SB_CLIENT["Browser Supabase Client (src/lib/supabaseClient.ts)<br/>VITE_SUPABASE_ANON_KEY only"]
+        UI --> API_CLIENT
     end
 
-    subgraph StateAndEvents ["UI Event & State Machine"]
-        B -- "Click (Optimistic UI)" --> S1{"Local isOnline State"}
-        S1 -- "Spring Animation" --> S2["Knob Position: Right (Online) / Left (Offline)"]
-        
-        F -- "Click Sub-Nav or Swipe Screen" --> STAGE_CHANGE{"Active Stage"}
-        STAGE_CHANGE --> P1["Preparing (Count)"]
-        STAGE_CHANGE --> P2["Ready (Count)"]
-        STAGE_CHANGE --> P3["Picked Up (Count)"]
-        
-        P1 -- "Mark Ready" --> P2
-        P2 -- "Mark Picked Up" --> P3
+    subgraph CloudRun ["Google Cloud Run Container (Express + tsx — 0.0.0.0:$PORT)"]
+        PROBES["GET /health & /healthz"]
+        CORS["Strict Origin CORS + Security Headers"]
+        RL["express-rate-limit<br/>Global /api (120/min) + /api/auth/login (15/15m)"]
+        AUTH_LOGIN["POST /api/auth/login<br/>Verify Firebase Phone ID Token"]
+        MW["requireRider Middleware<br/>supabase.auth.getUser -> delivery_partners"]
+
+        CORS --> RL
+        RL --> AUTH_LOGIN
+        RL --> MW
+
+        MW --> R_ME["GET /api/partner/me"]
+        MW --> R_STATUS["PUT /api/partner/status<br/>(KYC verified gate)"]
+        MW --> R_ORDERS["GET /api/orders<br/>PATCH /api/orders/:id/status<br/>POST /api/orders/:id/deliver (Max 5 OTP)"]
+        MW --> R_LOC["POST /api/location<br/>(Online only + Max 1/3s throttle)"]
+        MW --> R_FIN["GET /api/earnings?range=<br/>GET /api/payouts"]
+        MW --> R_SHIFTS["GET /api/shifts<br/>PUT /api/shifts/book"]
     end
 
-    subgraph Backend ["Google Cloud Run Container (Express + tsx)"]
-        PORT_GATE["Port 8080 / Host 0.0.0.0"]
-        HEALTH["GET /health (Liveness & Readiness Probe)"]
-        STATIC["Express Static Assets (/dist)"]
-        FALLBACK["SPA Fallback (index.html)"]
-        API_ROUTER["API Router (/api/*)"]
-        
-        PORT_GATE --> HEALTH
-        PORT_GATE --> STATIC
-        PORT_GATE --> FALLBACK
-        PORT_GATE --> API_ROUTER
+    subgraph External ["External Services (Shared SmartRun Infrastructure)"]
+        FB["Firebase Admin Auth<br/>verifyIdToken(token, checkRevoked=true)"]
+        SB_ADMIN["Supabase Admin Client<br/>(SERVICE_ROLE_KEY — server only)"]
+        SB_USER["Supabase User-Scoped Client<br/>(Bearer JWT -> auth.uid() RLS/RPCs)"]
+        DB[("Shared SmartRun PostgreSQL<br/>delivery_partners, deliveries,<br/>rider_location_history, rider_earnings,<br/>rider_payouts, rider_shifts")]
+
+        AUTH_LOGIN --> FB
+        AUTH_LOGIN --> SB_ADMIN
+        MW --> SB_ADMIN
+        R_STATUS --> SB_ADMIN
+        R_LOC --> SB_ADMIN
+        R_FIN --> SB_ADMIN
+        R_SHIFTS --> SB_ADMIN
+        R_ORDERS --> SB_USER
+        SB_ADMIN --> DB
+        SB_USER --> DB
     end
+
+    API_CLIENT --> CORS
 ```
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Partner as Restaurant Partner
-    participant UI as React Header & Sub-Nav
-    participant Gesture as Touch Gesture Engine
-    participant Motion as Framer Motion Engine
-    participant State as Order State Store
+    actor Rider as Delivery Partner
+    participant App as Rider Client
+    participant API as Express /api/auth/login
+    participant FB as Firebase Admin
+    participant SB as Supabase Auth & DB
 
-    Partner->>UI: Selects 'Order' in Floating Dock
-    UI->>UI: Mounts Row 2 Sub-Navbar (Preparing, Ready, Picked Up)
-    Partner->>Gesture: Swipes finger Right to Left (deltaX < -40)
-    Gesture->>State: Advances stage from 'Preparing' to 'Ready'
-    State->>Motion: Slide animate cards from right (+12px -> 0px)
-    State->>UI: Updates rectangular button active highlight
-```
-
-```mermaid
-graph TD
-    subgraph EarningsNavigation ["3-Tier Earnings Navigation & Drill-Down"]
-        MAIN["Main Earnings Dashboard (Daily | Week | Month)"]
-        MAIN -- "Select Month (e.g. August)" --> MONTH_VIEW["MonthEarningsInsideView"]
-        MONTH_VIEW -- "Select Week (e.g. 04 Aug-10 Aug)" --> WEEK_VIEW["WeekEarningsInsideView"]
-        WEEK_VIEW -- "Select Day (e.g. Sun, 10 Aug)" --> DAY_VIEW["DailyEarningsInsideView"]
-        
-        DAY_VIEW -- "Tailless Back Arrow" --> WEEK_VIEW
-        WEEK_VIEW -- "Tailless Back Arrow" --> MONTH_VIEW
-        MONTH_VIEW -- "Tailless Back Arrow" --> MAIN
-        
-        MAIN -- "Select Week Directly" --> DIRECT_WEEK["WeekEarningsInsideView"]
-        DIRECT_WEEK -- "Select Day" --> DIRECT_DAY["DailyEarningsInsideView"]
-        DIRECT_DAY -- "Back" --> DIRECT_WEEK
-        DIRECT_WEEK -- "Back" --> MAIN
+    Rider->>App: Completes Firebase Phone OTP
+    App->>API: POST /api/auth/login { idToken }
+    API->>FB: verifyIdToken(idToken, true)
+    FB-->>API: Decoded token (phone_number)
+    API->>SB: SELECT * FROM delivery_partners WHERE phone IN (...)
+    alt Not found or is_active = false
+        API-->>App: 403 "Not registered, contact support"
+    else Active Rider
+        opt auth_user_id is null
+            API->>SB: admin.createUser / link existing shared user
+            API->>SB: UPDATE delivery_partners SET auth_user_id = ...
+        end
+        API->>SB: admin.generateLink(magiclink) + anon.verifyOtp()
+        SB-->>API: Supabase Session (access_token, refresh_token)
+        API-->>App: 200 { session, user, partner }
     end
+    App->>API: GET /api/orders (Authorization: Bearer <access_token>)
+    API->>SB: requireRider -> auth.getUser(token) -> RPC rider_my_deliveries (as rider)
+    SB-->>API: Rider's deliveries
+    API-->>App: 200 { success: true, orders }
 ```
