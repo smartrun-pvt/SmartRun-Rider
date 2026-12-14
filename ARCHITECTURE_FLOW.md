@@ -3,17 +3,24 @@
 ```mermaid
 graph TD
     subgraph Client ["Client Layer (React 19 + Tailwind v4 + Motion)"]
-        UI["Locked Phase 1 UI Shell (src/App.tsx)"]
+        ONBOARD["Splash & Welcome Onboarding (src/components/OnboardingFlow.tsx)<br/>Already Registered? Yes -> Login | No -> Partner Registration"]
+        UI["Locked Phase 1 UI Shell (src/App.tsx)<br/>Top Online/Offline Toggle + 4-Tab Dashboard (Order, Earning, My Shifts, Profile)"]
+        ORDER_UI["Live Order Delivery Workflow (src/components/OrderWorkflowView.tsx)<br/>Offline/Wait -> Sound+Vibration Alert -> Accept -> Nav/Pickup/Verify -> Nav/Drop/OTP/Proof -> Update Earnings"]
         PROFILE_UI["Modular Profile & 9 Sub-Pages (src/components/profile/*)<br/>Earning, Documents & KYC, Notifications, Setting, Policies, Delete, Sign Out"]
         LOGIN_UI["Rider Login Page (src/components/LoginPage.tsx)<br/>2-Step Phone + 6-Digit OTP Flow"]
-        REG_UI["Partner Registration (src/components/PartnerRegistrationPage.tsx)<br/>Details -> OTP -> Docs -> Vehicle -> Bank -> Admin Verification"]
+        REG_UI["Partner Registration (src/components/PartnerRegistrationPage.tsx)<br/>Details -> OTP -> Docs -> Vehicle -> Bank -> Admin Verification (Pending/Rejected/Approved)"]
         API_CLIENT["Typed API Client (src/lib/apiClient.ts)<br/>In-Memory Bearer Token + AbortController"]
         SB_CLIENT["Browser Supabase Client (src/lib/supabaseClient.ts)<br/>VITE_SUPABASE_ANON_KEY only"]
+        ONBOARD --> LOGIN_UI
+        ONBOARD --> REG_UI
+        ONBOARD --> UI
+        UI --> ORDER_UI
         UI --> PROFILE_UI
         PROFILE_UI --> LOGIN_UI
         PROFILE_UI --> REG_UI
         LOGIN_UI --> REG_UI
         UI --> API_CLIENT
+        ORDER_UI --> API_CLIENT
         LOGIN_UI --> API_CLIENT
         REG_UI --> API_CLIENT
     end

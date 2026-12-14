@@ -1,16 +1,8 @@
 import { useState } from 'react';
 import { Bell, CheckCheck, ShieldCheck, CalendarClock, Wallet, Volume2 } from 'lucide-react';
+import type { PartnerNotificationItem } from '../../lib/deliveryWorkflow';
 
-interface NotificationItem {
-  id: string;
-  title: string;
-  body: string;
-  time: string;
-  category: 'alert' | 'kyc' | 'shift' | 'payout';
-  unread: boolean;
-}
-
-const INITIAL_NOTIFICATIONS: NotificationItem[] = [
+export const INITIAL_NOTIFICATIONS: PartnerNotificationItem[] = [
   {
     id: 'notif-1',
     title: 'Sound & Vibration Alerts Ready',
@@ -45,21 +37,40 @@ const INITIAL_NOTIFICATIONS: NotificationItem[] = [
   },
 ];
 
-export function NotificationsPage() {
-  const [items, setItems] = useState<NotificationItem[]>(INITIAL_NOTIFICATIONS);
+interface NotificationsPageProps {
+  items?: PartnerNotificationItem[];
+  onMarkAllRead?: () => void;
+  onMarkRead?: (id: string) => void;
+}
+
+export function NotificationsPage({
+  items: controlledItems,
+  onMarkAllRead,
+  onMarkRead,
+}: NotificationsPageProps) {
+  const [localItems, setLocalItems] = useState<PartnerNotificationItem[]>(INITIAL_NOTIFICATIONS);
+  const items = controlledItems ?? localItems;
   const unreadCount = items.filter((n) => n.unread).length;
 
   const markAllRead = () => {
-    setItems((prev) => prev.map((item) => ({ ...item, unread: false })));
+    if (onMarkAllRead) {
+      onMarkAllRead();
+    } else {
+      setLocalItems((prev) => prev.map((item) => ({ ...item, unread: false })));
+    }
   };
 
   const toggleItemRead = (id: string) => {
-    setItems((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, unread: false } : item))
-    );
+    if (onMarkRead) {
+      onMarkRead(id);
+    } else {
+      setLocalItems((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, unread: false } : item))
+      );
+    }
   };
 
-  const renderIcon = (category: NotificationItem['category']) => {
+  const renderIcon = (category: PartnerNotificationItem['category']) => {
     switch (category) {
       case 'alert':
         return <Volume2 className="w-4 h-4 text-emerald-700" />;

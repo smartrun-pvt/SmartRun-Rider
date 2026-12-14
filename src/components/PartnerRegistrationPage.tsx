@@ -30,6 +30,7 @@ import {
   formatIndianPhoneE164,
   syncRiderProfileToFirestore,
 } from '../lib/firebase';
+import { resolveApprovalBranch, type ApprovalStatus } from '../lib/deliveryWorkflow';
 
 export interface PartnerRegistrationRecord {
   applicationId: string;
@@ -54,6 +55,7 @@ interface PartnerRegistrationPageProps {
   onBackToLogin: () => void;
   onComplete: (record: PartnerRegistrationRecord) => void;
   onOpenSupport: () => void;
+  onEnterDashboard?: () => void;
 }
 
 type RegistrationStep = 'details' | 'otp' | 'documents' | 'vehicle' | 'bank' | 'verification';
@@ -104,10 +106,13 @@ export function PartnerRegistrationPage({
   onBackToLogin,
   onComplete,
   onOpenSupport,
+  onEnterDashboard,
 }: PartnerRegistrationPageProps) {
   const [step, setStep] = useState<RegistrationStep>('details');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [isCheckingStatus, setIsCheckingStatus] = useState<boolean>(false);
+  const [statusCheckMessage, setStatusCheckMessage] = useState<string | null>(null);
 
   // Step 1: Name, Mobile & Email
   const [fullName, setFullName] = useState<string>('');
@@ -982,76 +987,171 @@ export function PartnerRegistrationPage({
             </motion.form>
           )}
 
-          {step === 'verification' && submittedRecord && (
-            <motion.div
-              key="reg-verify"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              className="space-y-5"
-            >
-              <div className="text-center space-y-2">
-                <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
-                  <Clock className="w-7 h-7" />
-                </div>
-                <h1 className="text-2xl font-bold tracking-tight text-slate-950">
-                  Admin Verification Pending
-                </h1>
-                <p className="text-xs text-slate-500 max-w-sm mx-auto leading-relaxed">
-                  Your partner application has been submitted. Once our team approves your KYC
-                  documents, you can sign in and go online.
-                </p>
-              </div>
+          {step === 'verification' && submittedRecord && (() => {
+            const approvalInfo = resolveApprovalBranch(submittedRecord.kycStatus as ApprovalStatus);
+            const handleRefreshStatus = async () => {
+              if (isCheckingStatus) return;
+              setIsCheckingStatus(true);
+              setStatusCheckMessage(null);
+              try {
+                const me = await riderApi.getMe();
+                const nextStatus = (me.kyc_status as 'pending' | 'verified' | 'rejected') || 'pending';
+                const updated: PartnerRegistrationRecord = {
+                  ...submittedRecord,
+                  kycStatus: nextStatus,
+                };
+                setSubmittedRecord(updated);
+                onComplete(updated);
+                setStatusCheckMessage(
+                  nextStatus === 'verified'
+                    ? 'Application approved! You can now enter the Partner Dashboard.'
+                    : nextStatus === 'rejected'
+                      ? 'Application was rejected. Please update your documents and resubmit.'
+                      : 'Still under admin review. We will notify you once verified.'
+                );
+              } catch {
+                setStatusCheckMessage('Application is currently under admin review.');
+              } finally {
+                setIsCheckingStatus(false);
+              }
+            };
 
-              <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 divide-y divide-slate-200/70 text-xs">
-                <div className="py-2.5 flex items-center justify-between">
-                  <span className="text-slate-500">Application ID</span>
-                  <span className="font-mono font-semibold text-slate-900">
-                    {submittedRecord.applicationId}
-                  </span>
+            return (
+              <motion.div
+                key="reg-verify"
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="space-y-5"
+              >
+                <div className="text-center space-y-2">
+                  <div
+                    className={`w-14 h-14 rounded-2xl flex items-center justify-center mx-auto ${
+                      submittedRecord.kycStatus === 'verified'
+                        ? 'bg-emerald-50 text-emerald-600'
+                        : submittedRecord.kycStatus === 'rejected'
+                          ? 'bg-red-50 text-red-600'
+                          : 'bg-amber-50 text-amber-600'
+                    }`}
+                  >
+                    {submittedRecord.kycStatus === 'verified' ? (
+                      <CheckCircle2 className="w-7 h-7" />
+                    ) : submittedRecord.kycStatus === 'rejected' ? (
+                      <AlertCircle className="w-7 h-7" />
+                    ) : (
+                      <Clock className="w-7 h-7" />
+                    )}
+                  </div>
+                  <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                    {approvalInfo.headline}
+                  </h1>
+                  <p className="text-xs text-slate-500 max-w-sm mx-auto leading-relaxed">
+                    {approvalInfo.description}
+                  </p>
                 </div>
-                <div className="py-2.5 flex items-center justify-between">
-                  <span className="text-slate-500">Applicant</span>
-                  <span className="font-semibold text-slate-900">{submittedRecord.fullName}</span>
-                </div>
-                <div className="py-2.5 flex items-center justify-between">
-                  <span className="text-slate-500">Vehicle</span>
-                  <span className="font-mono font-semibold text-slate-900">
-                    {submittedRecord.vehicleNumber}
-                  </span>
-                </div>
-                <div className="py-2.5 flex items-center justify-between">
-                  <span className="text-slate-500">Bank Account</span>
-                  <span className="font-mono font-semibold text-slate-900">
-                    {submittedRecord.bankAccountMasked} · {submittedRecord.bankIfsc}
-                  </span>
-                </div>
-                <div className="py-2.5 flex items-center justify-between">
-                  <span className="text-slate-500">KYC Status</span>
-                  <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Pending Review
-                  </span>
-                </div>
-              </div>
 
-              <div className="space-y-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={onBackToLogin}
-                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm transition cursor-pointer"
-                >
-                  Back to Sign In
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenSupport}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
-                >
-                  Contact Support
-                </button>
-              </div>
-            </motion.div>
-          )}
+                <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 divide-y divide-slate-200/70 text-xs">
+                  <div className="py-2.5 flex items-center justify-between">
+                    <span className="text-slate-500">Application ID</span>
+                    <span className="font-mono font-semibold text-slate-900">
+                      {submittedRecord.applicationId}
+                    </span>
+                  </div>
+                  <div className="py-2.5 flex items-center justify-between">
+                    <span className="text-slate-500">Applicant</span>
+                    <span className="font-semibold text-slate-900">{submittedRecord.fullName}</span>
+                  </div>
+                  <div className="py-2.5 flex items-center justify-between">
+                    <span className="text-slate-500">Vehicle</span>
+                    <span className="font-mono font-semibold text-slate-900">
+                      {submittedRecord.vehicleNumber}
+                    </span>
+                  </div>
+                  <div className="py-2.5 flex items-center justify-between">
+                    <span className="text-slate-500">Bank Account</span>
+                    <span className="font-mono font-semibold text-slate-900">
+                      {submittedRecord.bankAccountMasked} · {submittedRecord.bankIfsc}
+                    </span>
+                  </div>
+                  <div className="py-2.5 flex items-center justify-between">
+                    <span className="text-slate-500">Admin Verification</span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-semibold ${
+                        submittedRecord.kycStatus === 'verified'
+                          ? 'text-emerald-700'
+                          : submittedRecord.kycStatus === 'rejected'
+                            ? 'text-red-700'
+                            : 'text-amber-700'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {approvalInfo.badgeText}
+                    </span>
+                  </div>
+                </div>
+
+                {statusCheckMessage && (
+                  <div className="p-3 rounded-xl bg-slate-100 text-xs text-slate-700 font-medium text-center">
+                    {statusCheckMessage}
+                  </div>
+                )}
+
+                <div className="space-y-2.5 pt-1">
+                  {approvalInfo.canEnterDashboard && onEnterDashboard ? (
+                    <button
+                      type="button"
+                      onClick={onEnterDashboard}
+                      className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm transition cursor-pointer"
+                    >
+                      Open Partner Dashboard
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleRefreshStatus}
+                        disabled={isCheckingStatus}
+                        className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                      >
+                        {isCheckingStatus ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Checking Approval Status...</span>
+                          </>
+                        ) : (
+                          <span>Check Verification Status</span>
+                        )}
+                      </button>
+
+                      {submittedRecord.kycStatus === 'rejected' && (
+                        <button
+                          type="button"
+                          onClick={() => setStep('documents')}
+                          className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition cursor-pointer"
+                        >
+                          Update & Resubmit Application
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={onBackToLogin}
+                        className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition cursor-pointer"
+                      >
+                        Back to Sign In
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onOpenSupport}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                  >
+                    Contact Support
+                  </button>
+                </div>
+              </motion.div>
+            );
+          })()}
         </AnimatePresence>
       </main>
 

@@ -25,6 +25,7 @@ import { AccountDeletePage } from './AccountDeletePage';
 import { SignOutPage } from './SignOutPage';
 import { DocumentsKycPage } from './DocumentsKycPage';
 import { NotificationsPage } from './NotificationsPage';
+import type { PartnerAppSettings, PartnerNotificationItem } from '../../lib/deliveryWorkflow';
 
 export type ProfileSubPage =
   | 'main'
@@ -90,6 +91,11 @@ interface ProfileTabViewProps {
   onOpenFullEarnings: () => void;
   onOpenSupport: () => void;
   profileToastMsg: string | null;
+  partnerSettings?: PartnerAppSettings;
+  onUpdateSettings?: (patch: Partial<PartnerAppSettings>) => void;
+  notifications?: PartnerNotificationItem[];
+  onMarkAllNotificationsRead?: () => void;
+  onMarkNotificationRead?: (id: string) => void;
 }
 
 export function ProfileTabView({
@@ -104,6 +110,11 @@ export function ProfileTabView({
   onOpenFullEarnings,
   onOpenSupport,
   profileToastMsg,
+  partnerSettings,
+  onUpdateSettings,
+  notifications,
+  onMarkAllNotificationsRead,
+  onMarkNotificationRead,
 }: ProfileTabViewProps) {
   const isLoggedIn = signedInRider !== null;
 
@@ -142,11 +153,22 @@ export function ProfileTabView({
   }
 
   if (profileSubPage === 'notifications') {
-    return <NotificationsPage />;
+    return (
+      <NotificationsPage
+        items={notifications}
+        onMarkAllRead={onMarkAllNotificationsRead}
+        onMarkRead={onMarkNotificationRead}
+      />
+    );
   }
 
   if (profileSubPage === 'setting') {
-    return <ProfileSettingsPage />;
+    return (
+      <ProfileSettingsPage
+        settings={partnerSettings}
+        onUpdateSettings={onUpdateSettings}
+      />
+    );
   }
 
   if (profileSubPage === 'privacy_policy') {

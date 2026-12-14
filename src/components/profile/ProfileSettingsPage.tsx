@@ -1,15 +1,30 @@
 import { useState } from 'react';
-import { Bell, Volume2, Navigation, Globe, CheckCircle2 } from 'lucide-react';
+import { Bell, Volume2, Vibrate, Navigation, Globe, CheckCircle2 } from 'lucide-react';
+import {
+  DEFAULT_PARTNER_SETTINGS,
+  type PartnerAppSettings,
+} from '../../lib/deliveryWorkflow';
 
-export function ProfileSettingsPage() {
-  const [pushAlerts, setPushAlerts] = useState<boolean>(true);
-  const [orderSound, setOrderSound] = useState<boolean>(true);
-  const [shiftReminders, setShiftReminders] = useState<boolean>(true);
-  const [mapApp, setMapApp] = useState<'google' | 'apple' | 'in_app'>('google');
-  const [language, setLanguage] = useState<'en' | 'hi' | 'kn'>('en');
+interface ProfileSettingsPageProps {
+  settings?: PartnerAppSettings;
+  onUpdateSettings?: (patch: Partial<PartnerAppSettings>) => void;
+}
+
+export function ProfileSettingsPage({
+  settings: controlledSettings,
+  onUpdateSettings,
+}: ProfileSettingsPageProps) {
+  const [localSettings, setLocalSettings] = useState<PartnerAppSettings>(DEFAULT_PARTNER_SETTINGS);
   const [savedNote, setSavedNote] = useState<string | null>(null);
 
-  const showSaved = (label: string) => {
+  const settings = controlledSettings ?? localSettings;
+
+  const updateSetting = (patch: Partial<PartnerAppSettings>, label: string) => {
+    if (onUpdateSettings) {
+      onUpdateSettings(patch);
+    } else {
+      setLocalSettings((prev) => ({ ...prev, ...patch }));
+    }
     setSavedNote(`${label} updated`);
     window.setTimeout(() => {
       setSavedNote((prev) => (prev === `${label} updated` ? null : prev));
@@ -33,19 +48,16 @@ export function ProfileSettingsPage() {
           <button
             type="button"
             role="switch"
-            aria-checked={pushAlerts}
+            aria-checked={settings.pushAlerts}
             aria-label="Toggle order push alerts"
-            onClick={() => {
-              setPushAlerts((v) => !v);
-              showSaved('Order push alerts');
-            }}
+            onClick={() => updateSetting({ pushAlerts: !settings.pushAlerts }, 'Order push alerts')}
             className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full p-0.5 transition-colors cursor-pointer ${
-              pushAlerts ? 'bg-emerald-600' : 'bg-slate-300'
+              settings.pushAlerts ? 'bg-emerald-600' : 'bg-slate-300'
             }`}
           >
             <span
               className={`inline-block h-6 w-6 rounded-full bg-white shadow-xs transition-transform ${
-                pushAlerts ? 'translate-x-5' : 'translate-x-0'
+                settings.pushAlerts ? 'translate-x-5' : 'translate-x-0'
               }`}
             />
           </button>
@@ -65,19 +77,47 @@ export function ProfileSettingsPage() {
           <button
             type="button"
             role="switch"
-            aria-checked={orderSound}
+            aria-checked={settings.orderSound}
             aria-label="Toggle order ringtone sound"
-            onClick={() => {
-              setOrderSound((v) => !v);
-              showSaved('Order ringtone');
-            }}
+            onClick={() => updateSetting({ orderSound: !settings.orderSound }, 'Order ringtone')}
             className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full p-0.5 transition-colors cursor-pointer ${
-              orderSound ? 'bg-emerald-600' : 'bg-slate-300'
+              settings.orderSound ? 'bg-emerald-600' : 'bg-slate-300'
             }`}
           >
             <span
               className={`inline-block h-6 w-6 rounded-full bg-white shadow-xs transition-transform ${
-                orderSound ? 'translate-x-5' : 'translate-x-0'
+                settings.orderSound ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+
+        {/* Vibration Alert */}
+        <div className="p-4 flex items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <Vibrate className="w-4 h-4 text-slate-500 mt-0.5 shrink-0" />
+            <div>
+              <p className="text-sm font-semibold text-slate-900">Order Vibration Alert</p>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Vibrate device immediately on incoming delivery requests
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.orderVibration}
+            aria-label="Toggle order vibration alert"
+            onClick={() =>
+              updateSetting({ orderVibration: !settings.orderVibration }, 'Order vibration')
+            }
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full p-0.5 transition-colors cursor-pointer ${
+              settings.orderVibration ? 'bg-emerald-600' : 'bg-slate-300'
+            }`}
+          >
+            <span
+              className={`inline-block h-6 w-6 rounded-full bg-white shadow-xs transition-transform ${
+                settings.orderVibration ? 'translate-x-5' : 'translate-x-0'
               }`}
             />
           </button>
@@ -97,19 +137,18 @@ export function ProfileSettingsPage() {
           <button
             type="button"
             role="switch"
-            aria-checked={shiftReminders}
+            aria-checked={settings.shiftReminders}
             aria-label="Toggle shift start reminders"
-            onClick={() => {
-              setShiftReminders((v) => !v);
-              showSaved('Shift reminders');
-            }}
+            onClick={() =>
+              updateSetting({ shiftReminders: !settings.shiftReminders }, 'Shift reminders')
+            }
             className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full p-0.5 transition-colors cursor-pointer ${
-              shiftReminders ? 'bg-emerald-600' : 'bg-slate-300'
+              settings.shiftReminders ? 'bg-emerald-600' : 'bg-slate-300'
             }`}
           >
             <span
               className={`inline-block h-6 w-6 rounded-full bg-white shadow-xs transition-transform ${
-                shiftReminders ? 'translate-x-5' : 'translate-x-0'
+                settings.shiftReminders ? 'translate-x-5' : 'translate-x-0'
               }`}
             />
           </button>
@@ -128,11 +167,13 @@ export function ProfileSettingsPage() {
           </label>
           <select
             id="pref-nav-app"
-            value={mapApp}
-            onChange={(e) => {
-              setMapApp(e.target.value as 'google' | 'apple' | 'in_app');
-              showSaved('Navigation preference');
-            }}
+            value={settings.mapApp}
+            onChange={(e) =>
+              updateSetting(
+                { mapApp: e.target.value as PartnerAppSettings['mapApp'] },
+                'Navigation preference'
+              )
+            }
             className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:border-slate-400"
           >
             <option value="google">Google Maps</option>
@@ -151,11 +192,13 @@ export function ProfileSettingsPage() {
           </label>
           <select
             id="pref-language"
-            value={language}
-            onChange={(e) => {
-              setLanguage(e.target.value as 'en' | 'hi' | 'kn');
-              showSaved('App language');
-            }}
+            value={settings.language}
+            onChange={(e) =>
+              updateSetting(
+                { language: e.target.value as PartnerAppSettings['language'] },
+                'App language'
+              )
+            }
             className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:border-slate-400"
           >
             <option value="en">English</option>

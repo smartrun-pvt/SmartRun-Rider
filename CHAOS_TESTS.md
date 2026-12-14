@@ -165,3 +165,16 @@ curl -sS -X PUT http://localhost:3000/api/shifts/book \
   4. Send malformed `POST /api/auth/register` with invalid IFSC or path-traversal filename (`../secret.pdf`) -> verify `400 Bad Request` with Zod field errors.
 - **Pass Criteria:**
   - Server always forces `kyc_status: 'pending'` and `is_active: false`; raw phone and bank account numbers never appear unmasked in logs.
+
+### Test 10: Complete SmartRUN Flowchart (Splash -> Onboarding -> Delivery Lifecycle -> Earnings Sync)
+- **Action:**
+  1. Launch app at `/` -> verify `Splash Screen` advances to `Welcome / Onboarding` (`Already registered with SmartRUN?`) with `Yes, Sign In with Mobile OTP`, `No, Register as New Partner`, and `Continue to Partner Dashboard`.
+  2. Enter Partner Dashboard -> toggle `Online/Offline` switch to `Offline` -> verify `You are Offline` screen blocks incoming alerts; toggle back to `Online` -> verify `Waiting for Delivery Request` transitions to `New Order Alert` (`#SR-9401`) with countdown and Sound/Vibration status.
+  3. Tap `Decline` -> verify return to waiting and dispatch of next order (`#SR-9402`); tap `Accept Order` -> progress through `Navigate to Store / Warehouse` -> `Arrive at Pickup Location` -> `Verify Order & Items`.
+  4. Attempt tapping `Confirm Pickup` before checking all item checkboxes -> verify button remains disabled until every item is verified.
+  5. Confirm pickup -> `Navigate to Customer` -> `Arrive at Customer Location` -> `Verify Delivery OTP / Recipient` -> submit invalid OTP `0000` -> verify inline alert and attempt counter decrement (locks after 5 failed tries).
+  6. Submit valid OTP -> attach proof (reject non-image or >5 MB files; allow JPG/PNG/WebP or quick capture) -> tap `Mark Order Delivered`.
+  7. Verify `Order Delivered · Earnings Updated` (`+₹90 Credited`), check `Delivered` tab shows `#SR-9402` at top with uppercase AM/PM timestamp, check `Earning` tab updated Today's Total (`₹1,008` -> `₹1,098`) and `SEE DETAILS` includes `#SR-9402`, and check `Profile -> Notifications` logged the payout credit.
+- **Pass Criteria:**
+  - Zero console errors, zero horizontal overflow on 390px mobile viewport, and locked Phase 1 header/navbar/earnings/shifts visuals remain untouched.
+  - Pure unit tests (`npx --yes tsx --test src/lib/deliveryWorkflow.test.ts`) pass 8/8.

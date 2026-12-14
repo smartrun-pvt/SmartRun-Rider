@@ -74,3 +74,11 @@
   2. Document filenames are restricted to safe alphanumeric/dot/dash characters (`<= 120` chars) and client file picker validates MIME types (`JPG`, `PNG`, `WebP`, `PDF`) and `5 MB` max size; bank account numbers are masked (`••••1234`) in UI state and never logged.
   3. `proofUrl` on `POST /api/orders/:id/deliver` enforces `https://` protocol and rejects `localhost`/`127.0.0.1`.
 
+### VULN-010: Client-Side Order Lifecycle Skipping, Offline Acceptance & Malicious Delivery Proof Uploads
+- **Attack Vector:** A rider attempts to accept an incoming order after switching Offline, confirm pickup without checking every order item, brute-force customer delivery OTPs, or upload executable/oversized files (`shell.php`, `payload.svg`, >5 MB) as delivery proof.
+- **Risk:** Unassigned/offline order races, missing-item customer disputes, fraudulent drop completion, or unsafe blob/filename injection in Delivery History.
+- **Defense Implemented:**
+  1. Pure state machine (`src/lib/deliveryWorkflow.ts`) enforces strict stage transitions (`canTransitionDeliveryStage`), blocks order acceptance while offline (`canAcceptIncomingOrder`), and keeps `Confirm Pickup` disabled until `areAllItemsVerified` returns `true`.
+  2. `verifyDeliveryOtpAttempt` mirrors backend `otpAttemptGuard` with a hard 5-attempt lockout and mandatory non-empty recipient name before advancing to proof upload.
+  3. `validateDeliveryProofFile` restricts delivery proof uploads to `image/jpeg`, `image/png`, and `image/webp` up to `5 MB` and strips unsafe filename characters before storing or rendering metadata; all authenticated mutations still route through server-enforced `riderApi` endpoints with KYC and ownership verification.
+

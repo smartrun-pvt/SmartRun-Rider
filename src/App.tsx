@@ -35,9 +35,20 @@ import {
   getProfileSubPageTitle,
   type ProfileSubPage,
 } from './components/profile/ProfileTabView';
+import { INITIAL_NOTIFICATIONS } from './components/profile/NotificationsPage';
+import { OnboardingFlow } from './components/OnboardingFlow';
+import { OrderWorkflowView } from './components/OrderWorkflowView';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { riderApi } from './lib/apiClient';
+import { riderApi, ApiError, getRiderAccessToken } from './lib/apiClient';
 import { auth, formatDisplayPhone, getRiderProfileFromFirestore } from './lib/firebase';
+import {
+  DEFAULT_PARTNER_SETTINGS,
+  INITIAL_DELIVERED_HISTORY,
+  applyCompletedDeliveryToTodayEarnings,
+  type CompletedDeliveryRecord,
+  type PartnerAppSettings,
+  type PartnerNotificationItem,
+} from './lib/deliveryWorkflow';
 
 export type TabType = 'order' | 'earning' | 'my_shifts' | 'profile';
 export type OrderCategory = 'new_order' | 'delivered';
@@ -2105,10 +2116,34 @@ function MonthEarningsInsideView({
 }
 
 export default function App() {
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('autostart') !== '1';
+  });
   const [activeTab, setActiveTab] = useState<TabType>('order');
   const [isOnline, setIsOnline] = useState<boolean>(true);
+  const [onlineStatusNotice, setOnlineStatusNotice] = useState<string | null>(null);
+  const statusDebounceRef = useRef<number | null>(null);
+  const statusAbortRef = useRef<AbortController | null>(null);
   const [orderCategory, setOrderCategory] = useState<OrderCategory>('new_order');
   const [orders, setOrders] = useState<Order[]>(INITIAL_ORDERS);
+  const [activeOrdersCount, setActiveOrdersCount] = useState<number>(0);
+  const [completedDeliveries, setCompletedDeliveries] = useState<CompletedDeliveryRecord[]>(
+    INITIAL_DELIVERED_HISTORY
+  );
+  const [dailyHeaderData, setDailyHeaderData] = useState<DailyEarningHeaderRecord[]>(
+    DAILY_HEADER_DATA
+  );
+  const [dailyTransactions, setDailyTransactions] = useState<DailyTransactionItem[]>(
+    SAMPLE_DAILY_TRANSACTIONS
+  );
+  const [partnerSettings, setPartnerSettings] = useState<PartnerAppSettings>(
+    DEFAULT_PARTNER_SETTINGS
+  );
+  const [notifications, setNotifications] = useState<PartnerNotificationItem[]>(
+    INITIAL_NOTIFICATIONS
+  );
   const [isSupportOpen, setIsSupportOpen] = useState<boolean>(false);
 
   // Rider authentication & Profile sub-page states (starts signed out -> Demo details shown)
@@ -2119,6 +2154,80 @@ export default function App() {
   const [profileSubPage, setProfileSubPage] = useState<ProfileSubPage>('main');
   const [profileToastMsg, setProfileToastMsg] = useState<string | null>(null);
   const profileToastTimerRef = useRef<number | null>(null);
+
+  const pushNotification = (
+    title: string,
+    body: string,
+    category: PartnerNotificationItem['category']
+  ) => {
+    setNotifications((prev) => [
+      {
+        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title,
+        body,
+        time: 'Just now',
+        category,
+        unread: true,
+      },
+      ...prev.slice(0, 29),
+    ]);
+  };
+
+  const handleToggleOnline = (nextOnline: boolean) => {
+    setIsOnline(nextOnline);
+    setOnlineStatusNotice(null);
+
+    if (statusDebounceRef.current !== null) {
+      window.clearTimeout(statusDebounceRef.current);
+    }
+    statusAbortRef.current?.abort();
+
+    if (!getRiderAccessToken()) {
+      return;
+    }
+
+    statusDebounceRef.current = window.setTimeout(() => {
+      const controller = new AbortController();
+      statusAbortRef.current = controller;
+      void riderApi
+        .updateStatus(nextOnline, controller.signal)
+        .catch((err) => {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          if (err instanceof ApiError && err.status === 403 && nextOnline) {
+            setIsOnline(false);
+            setOnlineStatusNotice(err.message);
+          }
+        });
+    }, 350);
+  };
+
+  const handleOrderDelivered = (record: CompletedDeliveryRecord) => {
+    setCompletedDeliveries((prev) => [record, ...prev]);
+    const currentToday = dailyHeaderData[0];
+    if (currentToday) {
+      const { nextHeader, nextTransactions } = applyCompletedDeliveryToTodayEarnings(
+        currentToday,
+        dailyTransactions,
+        record
+      );
+      setDailyHeaderData((prev) => (prev.length > 0 ? [nextHeader, ...prev.slice(1)] : prev));
+      setDailyTransactions(nextTransactions);
+    }
+    pushNotification(
+      `Order #${record.orderNumber} Delivered · +₹${record.totalPayout}`,
+      `Credited ₹${record.totalPayout} to Today's Earnings (Recipient: ${record.recipientName}).`,
+      'payout'
+    );
+  };
+
+  useEffect(() => {
+    return () => {
+      if (statusDebounceRef.current !== null) {
+        window.clearTimeout(statusDebounceRef.current);
+      }
+      statusAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -2167,8 +2276,9 @@ export default function App() {
 
   const handleLoginSuccess = (rider: SignedInRider) => {
     setSignedInRider(rider);
+    setShowOnboarding(false);
     setIsLoginPageOpen(false);
-    setActiveTab('profile');
+    setActiveTab('order');
     setProfileSubPage('main');
     showProfileToast(`Signed in as ${rider.name}`);
   };
@@ -2265,13 +2375,20 @@ export default function App() {
       }));
       setShiftToastMsg(`Confirmed ${slot.timeRange} shift for ${dateItem.dateNum} ${dateItem.monthShort}!`);
     }
+    if (getRiderAccessToken()) {
+      void riderApi
+        .bookShift(dateItem.id, slot.id, isBooked ? 'cancel' : 'book')
+        .catch(() => {
+          // Keep optimistic UI state when backend is in preview mode
+        });
+    }
     setSlotToConfirm(null);
     setTimeout(() => {
       setShiftToastMsg(null);
     }, 3500);
   };
 
-  const currentDay = DAILY_HEADER_DATA[selectedDayIndex] || DAILY_HEADER_DATA[0];
+  const currentDay = dailyHeaderData[selectedDayIndex] || dailyHeaderData[0];
   const currentPeriodList =
     earningPeriod === 'daily'
       ? DAILY_EARNINGS
@@ -2347,11 +2464,8 @@ export default function App() {
   const newOrdersList = orders.filter((o) => o.status !== 'delivered');
   const deliveredOrdersList = orders.filter((o) => o.status === 'delivered');
 
-  const newOrdersCount = newOrdersList.length;
-  const deliveredOrdersCount = deliveredOrdersList.length;
-
-  const currentDisplayOrders =
-    orderCategory === 'new_order' ? newOrdersList : deliveredOrdersList;
+  const newOrdersCount = activeOrdersCount;
+  const deliveredOrdersCount = completedDeliveries.length;
 
   return (
     <div className="min-h-screen bg-slate-50/50 text-slate-900 flex flex-col font-sans selection:bg-slate-100 selection:text-slate-900">
@@ -2363,7 +2477,17 @@ export default function App() {
           }}
           onComplete={(record) => {
             setRegistrationRecord(record);
+            pushNotification(
+              'Partner Application Submitted',
+              `Application ${record.applicationId} is currently under Admin Verification.`,
+              'kyc'
+            );
             showProfileToast('Application submitted for admin verification');
+          }}
+          onEnterDashboard={() => {
+            setIsRegisterPageOpen(false);
+            setShowOnboarding(false);
+            setActiveTab('order');
           }}
           onOpenSupport={() => setIsSupportOpen(true)}
         />
@@ -2378,6 +2502,13 @@ export default function App() {
           }}
           initialPhone={signedInRider?.phone}
         />
+      ) : showOnboarding && !signedInRider ? (
+        <OnboardingFlow
+          onSelectLogin={() => setIsLoginPageOpen(true)}
+          onSelectRegister={() => setIsRegisterPageOpen(true)}
+          onContinueToDashboard={() => setShowOnboarding(false)}
+          onOpenSupport={() => setIsSupportOpen(true)}
+        />
       ) : (
         <>
           {/* Top Sticky Header */}
@@ -2391,7 +2522,7 @@ export default function App() {
                 type="button"
                 role="switch"
                 aria-checked={isOnline}
-                onClick={() => setIsOnline(!isOnline)}
+                onClick={() => handleToggleOnline(!isOnline)}
                 aria-label={`Store status: ${isOnline ? 'Online' : 'Offline'}. Click to toggle.`}
                 className={`group relative inline-flex items-center h-8 w-[94px] rounded-full p-1 select-none cursor-pointer
                            transition-colors duration-300 active:scale-[0.97] 
@@ -2591,9 +2722,22 @@ export default function App() {
         onTouchEnd={activeTab === 'order' ? handleTouchEnd : undefined}
         className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 pb-24"
       >
-        {/* Order Page: New Order and Delivered pages - All content removed */}
+        {/* Order Page: Full Flowchart Delivery Lifecycle & Delivery History */}
         {activeTab === 'order' && (
-          <div className="min-h-[50vh]" />
+          <OrderWorkflowView
+            isOnline={isOnline}
+            onGoOnline={() => handleToggleOnline(true)}
+            orderCategory={orderCategory}
+            onSwitchToDeliveredTab={() => setOrderCategory('delivered')}
+            onOpenEarningsTab={() => setActiveTab('earning')}
+            onOpenSupport={() => setIsSupportOpen(true)}
+            settings={partnerSettings}
+            statusNotice={onlineStatusNotice}
+            completedDeliveries={completedDeliveries}
+            onOrderDelivered={handleOrderDelivered}
+            onNotify={pushNotification}
+            onActiveOrdersCountChange={setActiveOrdersCount}
+          />
         )}
 
         {/* Profile Tab View (Redesigned Burgundy & White-Gold Hero + Modular Pages) */}
@@ -2613,6 +2757,19 @@ export default function App() {
             }}
             onOpenSupport={() => setIsSupportOpen(true)}
             profileToastMsg={profileToastMsg}
+            partnerSettings={partnerSettings}
+            onUpdateSettings={(patch) =>
+              setPartnerSettings((prev) => ({ ...prev, ...patch }))
+            }
+            notifications={notifications}
+            onMarkAllNotificationsRead={() =>
+              setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })))
+            }
+            onMarkNotificationRead={(id) =>
+              setNotifications((prev) =>
+                prev.map((n) => (n.id === id ? { ...n, unread: false } : n))
+              )
+            }
           />
         )}
 
@@ -2684,7 +2841,7 @@ export default function App() {
                 adjustments={currentDay.adjustments ?? -62}
                 filter={dailyTransactionFilter}
                 onFilterChange={setDailyTransactionFilter}
-                transactions={SAMPLE_DAILY_TRANSACTIONS}
+                transactions={dailyTransactions}
               />
             )}
 
@@ -2764,7 +2921,7 @@ export default function App() {
                   adjustments={selectedDayFromWeek.adjustments ?? -62}
                   filter={dailyTransactionFilter}
                   onFilterChange={setDailyTransactionFilter}
-                  transactions={SAMPLE_DAILY_TRANSACTIONS}
+                  transactions={dailyTransactions}
                 />
               ) : selectedWeekFromMonth ? (
                 <WeekEarningsInsideView
@@ -2788,7 +2945,7 @@ export default function App() {
                   adjustments={selectedEarningDetail.adjustments ?? -62}
                   filter={dailyTransactionFilter}
                   onFilterChange={setDailyTransactionFilter}
-                  transactions={SAMPLE_DAILY_TRANSACTIONS}
+                  transactions={dailyTransactions}
                 />
               ) : selectedEarningDetail.id.startsWith('w-') || earningPeriod === 'week' ? (
                 <WeekEarningsInsideView
@@ -2860,10 +3017,10 @@ export default function App() {
                         type="button"
                         onClick={() =>
                           setSelectedDayIndex((prev) =>
-                            Math.min(prev + 1, DAILY_HEADER_DATA.length - 1)
+                            Math.min(prev + 1, dailyHeaderData.length - 1)
                           )
                         }
-                        disabled={selectedDayIndex >= DAILY_HEADER_DATA.length - 1}
+                        disabled={selectedDayIndex >= dailyHeaderData.length - 1}
                         aria-label="Previous day"
                         className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-30 disabled:pointer-events-none transition cursor-pointer"
                       >
