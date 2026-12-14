@@ -1,0 +1,60 @@
+{
+  "entities": {
+    "RiderProfile": {
+      "title": "Rider Profile",
+      "description": "Private authenticated rider profile linked to Firebase Phone Auth UID",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the rider"
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20,
+          "pattern": "^\\+[1-9][0-9]{7,14}$",
+          "description": "E.164 verified phone number"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Rider display name"
+        },
+        "kycStatus": {
+          "type": "string",
+          "enum": ["pending", "submitted", "verified", "rejected"],
+          "description": "Rider KYC verification state (server/admin controlled)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial profile creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of most recent OTP sign-in"
+        }
+      },
+      "required": ["uid", "phone", "name", "kycStatus", "createdAt", "updatedAt", "lastLoginAt"]
+    }
+  },
+  "firestore": {
+    "/riders/{riderId}": {
+      "schema": {
+        "$ref": "#/entities/RiderProfile"
+      },
+      "description": "Owner-isolated rider profile documents keyed by Firebase Auth UID"
+    }
+  }
+}

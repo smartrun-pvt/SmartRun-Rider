@@ -35,7 +35,9 @@ import {
   getProfileSubPageTitle,
   type ProfileSubPage,
 } from './components/profile/ProfileTabView';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { riderApi } from './lib/apiClient';
+import { auth, formatDisplayPhone, getRiderProfileFromFirestore } from './lib/firebase';
 
 export type TabType = 'order' | 'earning' | 'my_shifts' | 'profile';
 export type OrderCategory = 'new_order' | 'delivered';
@@ -2119,6 +2121,32 @@ export default function App() {
   const profileToastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!active || !user) return;
+      try {
+        const profile = await getRiderProfileFromFirestore(user.uid);
+        if (!active) return;
+        const phone = formatDisplayPhone(profile?.phone || user.phoneNumber || '');
+        setSignedInRider((prev) =>
+          prev ?? {
+            id: user.uid,
+            name: profile?.name || user.displayName || 'Smartrun Partner',
+            phone,
+            kycStatus: profile?.kycStatus || 'pending',
+          }
+        );
+      } catch {
+        // Keep current state if Firestore read fails during background restore
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
     return () => {
       if (profileToastTimerRef.current !== null) {
         window.clearTimeout(profileToastTimerRef.current);
@@ -2147,6 +2175,7 @@ export default function App() {
 
   const handleConfirmSignOut = () => {
     riderApi.logout();
+    void signOut(auth).catch(() => {});
     setIsOnline(false);
     setSignedInRider(null);
     setProfileSubPage('main');
@@ -2155,6 +2184,7 @@ export default function App() {
 
   const handleConfirmDeleteAccount = () => {
     riderApi.logout();
+    void signOut(auth).catch(() => {});
     setIsOnline(false);
     setSignedInRider(null);
     setProfileSubPage('main');

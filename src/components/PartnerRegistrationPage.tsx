@@ -18,7 +18,18 @@ import {
   FileCheck2,
   ArrowRight,
 } from 'lucide-react';
+import {
+  RecaptchaVerifier,
+  signInWithPhoneNumber,
+  type ConfirmationResult,
+} from 'firebase/auth';
 import { riderApi, ApiError } from '../lib/apiClient';
+import {
+  auth,
+  formatFirebaseAuthError,
+  formatIndianPhoneE164,
+  syncRiderProfileToFirestore,
+} from '../lib/firebase';
 
 export interface PartnerRegistrationRecord {
   applicationId: string;
@@ -126,6 +137,33 @@ export function PartnerRegistrationPage({
   // Step 6: Submitted Application State
   const [submittedRecord, setSubmittedRecord] = useState<PartnerRegistrationRecord | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const recaptchaContainerRef = useRef<HTMLDivElement | null>(null);
+  const recaptchaVerifierRef = useRef<RecaptchaVerifier | null>(null);
+  const confirmationResultRef = useRef<ConfirmationResult | null>(null);
+
+  const resetRecaptcha = () => {
+    try {
+      recaptchaVerifierRef.current?.clear();
+    } catch {
+      // Ignore cleanup errors
+    }
+    recaptchaVerifierRef.current = null;
+    if (recaptchaContainerRef.current) {
+      recaptchaContainerRef.current.innerHTML = '';
+    }
+  };
+
+  const getRecaptchaVerifier = (): RecaptchaVerifier => {
+    resetRecaptcha();
+    if (!recaptchaContainerRef.current) {
+      throw new Error('Verification widget is not ready. Please try again.');
+    }
+    const verifier = new RecaptchaVerifier(auth, recaptchaContainerRef.current, {
+      size: 'invisible',
+    });
+    recaptchaVerifierRef.current = verifier;
+    return verifier;
+  };
 
   useEffect(() => {
     if (resendSeconds <= 0) return;
@@ -138,6 +176,7 @@ export function PartnerRegistrationPage({
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
+      resetRecaptcha();
     };
   }, []);
 
@@ -153,8 +192,20 @@ export function PartnerRegistrationPage({
     setStep(prevStep);
   };
 
-  const handleDetailsNext = (e: React.FormEvent) => {
+  const dispatchRegistrationOtp = async () => {
+    const e164Phone = formatIndianPhoneE164(phoneDigits);
+    const verifier = getRecaptchaVerifier();
+    const confirmationResult = await signInWithPhoneNumber(auth, e164Phone, verifier);
+    confirmationResultRef.current = confirmationResult;
+    setOtpDigits(['', '', '', '', '', '']);
+    setResendSeconds(30);
+    setStep('otp');
+    window.setTimeout(() => otpInputRefs.current[0]?.focus(), 100);
+  };
+
+  const handleDetailsNext = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const trimmedName = fullName.trim();
     const trimmedEmail = email.trim();
 
@@ -172,10 +223,29 @@ export function PartnerRegistrationPage({
     }
 
     setErrorMsg(null);
-    setOtpDigits(['', '', '', '', '', '']);
-    setResendSeconds(30);
-    setStep('otp');
-    window.setTimeout(() => otpInputRefs.current[0]?.focus(), 100);
+    setIsSubmitting(true);
+    try {
+      await dispatchRegistrationOtp();
+    } catch (err) {
+      resetRecaptcha();
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleResendRegistrationOtp = async () => {
+    if (resendSeconds > 0 || isSubmitting) return;
+    setErrorMsg(null);
+    setIsSubmitting(true);
+    try {
+      await dispatchRegistrationOtp();
+    } catch (err) {
+      resetRecaptcha();
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleOtpChange = (index: number, raw: string) => {
@@ -223,14 +293,31 @@ export function PartnerRegistrationPage({
     }
   };
 
-  const handleVerifyOtpNext = (e: React.FormEvent) => {
+  const handleVerifyOtpNext = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!/^\d{6}$/.test(otpDigits.join(''))) {
+    if (isSubmitting) return;
+    const code = otpDigits.join('');
+    if (!/^\d{6}$/.test(code)) {
       setErrorMsg('Enter the complete 6-digit OTP code.');
       return;
     }
+    if (!confirmationResultRef.current) {
+      setErrorMsg('OTP session expired. Please request a new code.');
+      setStep('details');
+      return;
+    }
+
     setErrorMsg(null);
-    setStep('documents');
+    setIsSubmitting(true);
+    try {
+      const credential = await confirmationResultRef.current.confirm(code);
+      await syncRiderProfileToFirestore(credential.user, fullName.trim());
+      setStep('documents');
+    } catch (err) {
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleFilePick = (
@@ -493,10 +580,20 @@ export function PartnerRegistrationPage({
 
               <button
                 type="submit"
-                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                disabled={isSubmitting}
+                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
               >
-                <span>Send Mobile OTP</span>
-                <ArrowRight className="w-4 h-4" />
+                {isSubmitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Sending OTP...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Send Mobile OTP</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
               </button>
             </motion.form>
           )}
@@ -556,12 +653,9 @@ export function PartnerRegistrationPage({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => {
-                      setOtpDigits(['', '', '', '', '', '']);
-                      setResendSeconds(30);
-                      otpInputRefs.current[0]?.focus();
-                    }}
-                    className="inline-flex items-center gap-1 font-semibold text-emerald-700 cursor-pointer"
+                    onClick={handleResendRegistrationOtp}
+                    disabled={isSubmitting}
+                    className="inline-flex items-center gap-1 font-semibold text-emerald-700 cursor-pointer disabled:opacity-50"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>Resend OTP</span>
@@ -578,10 +672,20 @@ export function PartnerRegistrationPage({
 
               <button
                 type="submit"
-                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                disabled={isSubmitting}
+                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
               >
-                <span>Verify & Continue</span>
-                <ArrowRight className="w-4 h-4" />
+                {isSubmitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Verifying...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Verify & Continue</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
               </button>
             </motion.form>
           )}
@@ -958,6 +1062,7 @@ export function PartnerRegistrationPage({
           <span>SmartRun Material pvt. ltd</span>
         </span>
       </footer>
+      <div ref={recaptchaContainerRef} className="sr-only" />
     </div>
   );
 }

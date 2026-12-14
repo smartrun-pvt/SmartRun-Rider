@@ -15,7 +15,20 @@ import {
   Wallet,
   Copyright,
 } from 'lucide-react';
+import {
+  RecaptchaVerifier,
+  signInWithPhoneNumber,
+  signOut,
+  type ConfirmationResult,
+} from 'firebase/auth';
 import { riderApi, ApiError } from '../lib/apiClient';
+import {
+  auth,
+  formatDisplayPhone,
+  formatFirebaseAuthError,
+  formatIndianPhoneE164,
+  syncRiderProfileToFirestore,
+} from '../lib/firebase';
 
 export interface SignedInRider {
   id: string;
@@ -59,6 +72,33 @@ export function LoginPage({
 
   const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const recaptchaContainerRef = useRef<HTMLDivElement | null>(null);
+  const recaptchaVerifierRef = useRef<RecaptchaVerifier | null>(null);
+  const confirmationResultRef = useRef<ConfirmationResult | null>(null);
+
+  const resetRecaptcha = () => {
+    try {
+      recaptchaVerifierRef.current?.clear();
+    } catch {
+      // Ignore cleanup errors from detached widgets
+    }
+    recaptchaVerifierRef.current = null;
+    if (recaptchaContainerRef.current) {
+      recaptchaContainerRef.current.innerHTML = '';
+    }
+  };
+
+  const getRecaptchaVerifier = (): RecaptchaVerifier => {
+    resetRecaptcha();
+    if (!recaptchaContainerRef.current) {
+      throw new Error('Verification widget is not ready. Please try again.');
+    }
+    const verifier = new RecaptchaVerifier(auth, recaptchaContainerRef.current, {
+      size: 'invisible',
+    });
+    recaptchaVerifierRef.current = verifier;
+    return verifier;
+  };
 
   // Resend countdown timer
   useEffect(() => {
@@ -69,10 +109,11 @@ export function LoginPage({
     return () => window.clearInterval(timer);
   }, [resendSeconds]);
 
-  // Cancel any in-flight request on unmount
+  // Cancel any in-flight request & cleanup reCAPTCHA on unmount
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
+      resetRecaptcha();
     };
   }, []);
 
@@ -84,6 +125,24 @@ export function LoginPage({
     const cleaned = e.target.value.replace(/\D/g, '').slice(0, 10);
     setPhoneDigits(cleaned);
     if (errorMsg) setErrorMsg(null);
+  };
+
+  const dispatchPhoneOtp = async (isResend: boolean) => {
+    const e164Phone = formatIndianPhoneE164(phoneDigits);
+    const verifier = getRecaptchaVerifier();
+    const confirmationResult = await signInWithPhoneNumber(auth, e164Phone, verifier);
+    confirmationResultRef.current = confirmationResult;
+    setStep('otp');
+    setOtpDigits(['', '', '', '', '', '']);
+    setResendSeconds(30);
+    setInfoMsg(
+      isResend
+        ? `New verification code sent to ${maskPhoneDisplay(phoneDigits)}`
+        : `6-digit code sent to ${maskPhoneDisplay(phoneDigits)}`
+    );
+    window.setTimeout(() => {
+      otpInputRefs.current[0]?.focus();
+    }, 120);
   };
 
   const handleSendOtp = async (e: React.FormEvent) => {
@@ -100,15 +159,10 @@ export function LoginPage({
     setIsSubmitting(true);
 
     try {
-      // Brief transition settling into OTP step
-      await new Promise((resolve) => window.setTimeout(resolve, 320));
-      setStep('otp');
-      setOtpDigits(['', '', '', '', '', '']);
-      setResendSeconds(30);
-      setInfoMsg(`6-digit code sent to ${maskPhoneDisplay(phoneDigits)}`);
-      window.setTimeout(() => {
-        otpInputRefs.current[0]?.focus();
-      }, 120);
+      await dispatchPhoneOtp(false);
+    } catch (err) {
+      resetRecaptcha();
+      setErrorMsg(formatFirebaseAuthError(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -171,13 +225,20 @@ export function LoginPage({
     }
   };
 
-  const handleResendOtp = () => {
+  const handleResendOtp = async () => {
     if (resendSeconds > 0 || isSubmitting) return;
     setErrorMsg(null);
-    setOtpDigits(['', '', '', '', '', '']);
-    setResendSeconds(30);
-    setInfoMsg(`New verification code sent to ${maskPhoneDisplay(phoneDigits)}`);
-    otpInputRefs.current[0]?.focus();
+    setInfoMsg(null);
+    setIsSubmitting(true);
+
+    try {
+      await dispatchPhoneOtp(true);
+    } catch (err) {
+      resetRecaptcha();
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
@@ -189,6 +250,12 @@ export function LoginPage({
       return;
     }
 
+    if (!confirmationResultRef.current) {
+      setErrorMsg('OTP session expired. Please request a new code.');
+      setStep('phone');
+      return;
+    }
+
     setErrorMsg(null);
     setIsSubmitting(true);
 
@@ -196,39 +263,52 @@ export function LoginPage({
     abortControllerRef.current = new AbortController();
 
     try {
-      // If a Firebase Phone Auth ID token is injected by native/web Firebase SDK, authenticate against /api/auth/login
-      const externalFirebaseToken = (
-        window as unknown as { __SMARTRUN_FIREBASE_ID_TOKEN__?: string }
-      ).__SMARTRUN_FIREBASE_ID_TOKEN__;
+      const credential = await confirmationResultRef.current.confirm(otpCode);
+      const firebaseUser = credential.user;
+      const idToken = await firebaseUser.getIdToken();
 
-      if (externalFirebaseToken && externalFirebaseToken.length >= 20) {
-        const result = await riderApi.loginWithFirebaseToken(externalFirebaseToken);
+      // Persist/sync rider profile in Firestore under security rules
+      const firestoreProfile = await syncRiderProfileToFirestore(firebaseUser);
+
+      // Exchange Firebase Phone Auth ID token for Supabase Rider session when backend is configured
+      try {
+        const result = await riderApi.loginWithFirebaseToken(idToken);
         onLoginSuccess({
           id: result.partner.id,
           name: result.partner.name,
-          phone: result.partner.phone,
+          phone: formatDisplayPhone(result.partner.phone),
           kycStatus: result.partner.kyc_status,
+          email: result.partner.email ?? undefined,
         });
         return;
+      } catch (apiErr) {
+        if (apiErr instanceof ApiError) {
+          // If Supabase backend secrets are not configured yet (503), sign in with verified Firebase Phone session
+          if (apiErr.status === 503) {
+            onLoginSuccess({
+              id: firebaseUser.uid,
+              name: firestoreProfile.name,
+              phone: formatDisplayPhone(firestoreProfile.phone),
+              kycStatus: firestoreProfile.kycStatus,
+            });
+            return;
+          }
+          // Reject unregistered/blocked riders cleanly and clear Firebase session
+          await signOut(auth).catch(() => {});
+          setErrorMsg(apiErr.message);
+          return;
+        }
+        // Network / offline fallback when backend is unreachable
+        onLoginSuccess({
+          id: firebaseUser.uid,
+          name: firestoreProfile.name,
+          phone: formatDisplayPhone(firestoreProfile.phone),
+          kycStatus: firestoreProfile.kycStatus,
+        });
       }
-
-      // Verify backend health while settling UI preview login when Cloud Run Firebase Web credentials are not yet configured
-      await fetch('/healthz', { signal: abortControllerRef.current.signal }).catch(() => null);
-      await new Promise((resolve) => window.setTimeout(resolve, 380));
-
-      onLoginSuccess({
-        id: 'PTR-9921448',
-        name: 'Smartrun Partner',
-        phone: `+91 ${phoneDigits.slice(0, 5)} ${phoneDigits.slice(5)}`,
-        kycStatus: 'verified',
-      });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
-      if (err instanceof ApiError) {
-        setErrorMsg(err.message);
-      } else {
-        setErrorMsg('Unable to sign in right now. Please try again.');
-      }
+      setErrorMsg(formatFirebaseAuthError(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -563,6 +643,7 @@ export function LoginPage({
           </span>
         </footer>
       </div>
+      <div ref={recaptchaContainerRef} className="sr-only" />
     </div>
   );
 }

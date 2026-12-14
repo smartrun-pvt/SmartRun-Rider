@@ -1,0 +1,107 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        (request.auth.token.phone_number is string && request.auth.token.phone_number.size() >= 8)
+      );
+    }
+
+    function isOwner(riderId) {
+      return isSignedIn() && request.auth.uid == riderId;
+    }
+
+    function isValidRiderProfile(data, riderId) {
+      return data.keys().hasAll([
+        'uid',
+        'phone',
+        'name',
+        'kycStatus',
+        'createdAt',
+        'updatedAt',
+        'lastLoginAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid',
+        'phone',
+        'name',
+        'kycStatus',
+        'createdAt',
+        'updatedAt',
+        'lastLoginAt'
+      ]) &&
+      data.uid is string &&
+      data.uid.size() >= 1 &&
+      data.uid.size() <= 128 &&
+      data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.uid == request.auth.uid &&
+      data.uid == riderId &&
+      data.phone is string &&
+      data.phone.size() >= 8 &&
+      data.phone.size() <= 20 &&
+      data.phone.matches('^\\+[1-9][0-9]{7,14}$') &&
+      (!(request.auth.token.phone_number is string) || data.phone == request.auth.token.phone_number) &&
+      data.name is string &&
+      data.name.size() >= 1 &&
+      data.name.size() <= 100 &&
+      data.kycStatus is string &&
+      data.kycStatus in ['pending', 'submitted', 'verified', 'rejected'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp &&
+      data.lastLoginAt is timestamp;
+    }
+
+    // 3. Rider Profiles Collection (Strict Owner-Only PII Isolation)
+    match /riders/{riderId} {
+      allow get: if isValidId(riderId) && isOwner(riderId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(riderId) &&
+        isOwner(riderId) &&
+        isValidRiderProfile(incoming(), riderId) &&
+        incoming().kycStatus == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().lastLoginAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(riderId) &&
+        isOwner(riderId) &&
+        isValidRiderProfile(incoming(), riderId) &&
+        incoming().uid == existing().uid &&
+        incoming().phone == existing().phone &&
+        incoming().kycStatus == existing().kycStatus &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().lastLoginAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt', 'lastLoginAt']);
+
+      allow delete: if false;
+    }
+  }
+}
