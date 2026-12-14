@@ -27,6 +27,10 @@ import {
 } from 'lucide-react';
 import { LoginPage, type SignedInRider } from './components/LoginPage';
 import {
+  PartnerRegistrationPage,
+  type PartnerRegistrationRecord,
+} from './components/PartnerRegistrationPage';
+import {
   ProfileTabView,
   getProfileSubPageTitle,
   type ProfileSubPage,
@@ -2107,7 +2111,9 @@ export default function App() {
 
   // Rider authentication & Profile sub-page states (starts signed out -> Demo details shown)
   const [isLoginPageOpen, setIsLoginPageOpen] = useState<boolean>(false);
+  const [isRegisterPageOpen, setIsRegisterPageOpen] = useState<boolean>(false);
   const [signedInRider, setSignedInRider] = useState<SignedInRider | null>(null);
+  const [registrationRecord, setRegistrationRecord] = useState<PartnerRegistrationRecord | null>(null);
   const [profileSubPage, setProfileSubPage] = useState<ProfileSubPage>('main');
   const [profileToastMsg, setProfileToastMsg] = useState<string | null>(null);
   const profileToastTimerRef = useRef<number | null>(null);
@@ -2319,11 +2325,27 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50/50 text-slate-900 flex flex-col font-sans selection:bg-slate-100 selection:text-slate-900">
-      {isLoginPageOpen ? (
+      {isRegisterPageOpen ? (
+        <PartnerRegistrationPage
+          onBackToLogin={() => {
+            setIsRegisterPageOpen(false);
+            setIsLoginPageOpen(true);
+          }}
+          onComplete={(record) => {
+            setRegistrationRecord(record);
+            showProfileToast('Application submitted for admin verification');
+          }}
+          onOpenSupport={() => setIsSupportOpen(true)}
+        />
+      ) : isLoginPageOpen ? (
         <LoginPage
           onBack={() => setIsLoginPageOpen(false)}
           onLoginSuccess={handleLoginSuccess}
           onOpenSupport={() => setIsSupportOpen(true)}
+          onOpenRegister={() => {
+            setIsLoginPageOpen(false);
+            setIsRegisterPageOpen(true);
+          }}
           initialPhone={signedInRider?.phone}
         />
       ) : (
@@ -2548,9 +2570,11 @@ export default function App() {
         {activeTab === 'profile' && (
           <ProfileTabView
             signedInRider={signedInRider}
+            registrationRecord={registrationRecord}
             profileSubPage={profileSubPage}
             onSelectSubPage={setProfileSubPage}
             onOpenLogin={() => setIsLoginPageOpen(true)}
+            onOpenRegister={() => setIsRegisterPageOpen(true)}
             onConfirmSignOut={handleConfirmSignOut}
             onConfirmDeleteAccount={handleConfirmDeleteAccount}
             onOpenFullEarnings={() => {

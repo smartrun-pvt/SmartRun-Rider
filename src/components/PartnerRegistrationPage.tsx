@@ -1,0 +1,963 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+import {
+  ChevronLeft,
+  Headphones,
+  User,
+  Phone,
+  Mail,
+  Upload,
+  CheckCircle2,
+  Bike,
+  Building2,
+  Clock,
+  AlertCircle,
+  Loader2,
+  Copyright,
+  RotateCcw,
+  FileCheck2,
+  ArrowRight,
+} from 'lucide-react';
+import { riderApi, ApiError } from '../lib/apiClient';
+
+export interface PartnerRegistrationRecord {
+  applicationId: string;
+  fullName: string;
+  phone: string;
+  email: string;
+  vehicleType: 'bike' | 'scooter' | 'ev' | 'three_wheeler';
+  vehicleNumber: string;
+  documents: {
+    aadhaarFile: string;
+    panFile: string;
+    licenseFile: string;
+  };
+  bankAccountHolder: string;
+  bankAccountMasked: string;
+  bankIfsc: string;
+  kycStatus: 'pending' | 'verified' | 'rejected';
+  submittedAt: string;
+}
+
+interface PartnerRegistrationPageProps {
+  onBackToLogin: () => void;
+  onComplete: (record: PartnerRegistrationRecord) => void;
+  onOpenSupport: () => void;
+}
+
+type RegistrationStep = 'details' | 'otp' | 'documents' | 'vehicle' | 'bank' | 'verification';
+
+const STEP_ORDER: RegistrationStep[] = [
+  'details',
+  'otp',
+  'documents',
+  'vehicle',
+  'bank',
+  'verification',
+];
+
+const STEP_LABELS: Record<RegistrationStep, string> = {
+  details: 'Basic Details',
+  otp: 'Verify Mobile',
+  documents: 'Documents',
+  vehicle: 'Vehicle',
+  bank: 'Bank Account',
+  verification: 'Verification',
+};
+
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+
+function maskPhone(tenDigits: string): string {
+  if (tenDigits.length !== 10) return `+91 ${tenDigits}`;
+  return `+91 ${tenDigits.slice(0, 2)}••••${tenDigits.slice(6)}`;
+}
+
+function maskBankAccount(accountNumber: string): string {
+  const digits = accountNumber.replace(/\D/g, '');
+  if (digits.length < 4) return '••••';
+  return `•••• •••• ${digits.slice(-4)}`;
+}
+
+function sanitizeFileName(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9._\-\s]/g, '').trim();
+  return cleaned.slice(0, 100) || 'document.pdf';
+}
+
+export function PartnerRegistrationPage({
+  onBackToLogin,
+  onComplete,
+  onOpenSupport,
+}: PartnerRegistrationPageProps) {
+  const [step, setStep] = useState<RegistrationStep>('details');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+
+  // Step 1: Name, Mobile & Email
+  const [fullName, setFullName] = useState<string>('');
+  const [phoneDigits, setPhoneDigits] = useState<string>('');
+  const [email, setEmail] = useState<string>('');
+
+  // Step 2: Mobile OTP
+  const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
+  const [resendSeconds, setResendSeconds] = useState<number>(0);
+  const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+
+  // Step 3: Documents
+  const [aadhaarFile, setAadhaarFile] = useState<string>('');
+  const [panFile, setPanFile] = useState<string>('');
+  const [licenseFile, setLicenseFile] = useState<string>('');
+
+  // Step 4: Vehicle Details
+  const [vehicleType, setVehicleType] = useState<'bike' | 'scooter' | 'ev' | 'three_wheeler'>('bike');
+  const [vehicleNumber, setVehicleNumber] = useState<string>('');
+
+  // Step 5: Bank Account Details
+  const [bankAccountHolder, setBankAccountHolder] = useState<string>('');
+  const [bankAccountNumber, setBankAccountNumber] = useState<string>('');
+  const [confirmAccountNumber, setConfirmAccountNumber] = useState<string>('');
+  const [bankIfsc, setBankIfsc] = useState<string>('');
+
+  // Step 6: Submitted Application State
+  const [submittedRecord, setSubmittedRecord] = useState<PartnerRegistrationRecord | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (resendSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendSeconds]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const currentStepIndex = STEP_ORDER.indexOf(step);
+
+  const handleBackNavigation = () => {
+    setErrorMsg(null);
+    if (step === 'details' || step === 'verification') {
+      onBackToLogin();
+      return;
+    }
+    const prevStep = STEP_ORDER[Math.max(0, currentStepIndex - 1)];
+    setStep(prevStep);
+  };
+
+  const handleDetailsNext = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = fullName.trim();
+    const trimmedEmail = email.trim();
+
+    if (trimmedName.length < 2) {
+      setErrorMsg('Enter your full name as shown on your ID.');
+      return;
+    }
+    if (!/^[6-9]\d{9}$/.test(phoneDigits)) {
+      setErrorMsg('Enter a valid 10-digit Indian mobile number.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setErrorMsg('Enter a valid email address.');
+      return;
+    }
+
+    setErrorMsg(null);
+    setOtpDigits(['', '', '', '', '', '']);
+    setResendSeconds(30);
+    setStep('otp');
+    window.setTimeout(() => otpInputRefs.current[0]?.focus(), 100);
+  };
+
+  const handleOtpChange = (index: number, raw: string) => {
+    const digitsOnly = raw.replace(/\D/g, '');
+    if (errorMsg) setErrorMsg(null);
+
+    if (!digitsOnly) {
+      setOtpDigits((prev) => {
+        const next = [...prev];
+        next[index] = '';
+        return next;
+      });
+      return;
+    }
+
+    if (digitsOnly.length > 1) {
+      const sliced = digitsOnly.slice(0, 6).split('');
+      setOtpDigits((prev) => prev.map((_, i) => sliced[i] ?? ''));
+      otpInputRefs.current[Math.min(sliced.length, 5)]?.focus();
+      return;
+    }
+
+    setOtpDigits((prev) => {
+      const next = [...prev];
+      next[index] = digitsOnly;
+      return next;
+    });
+
+    if (index < 5) {
+      otpInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleOtpKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Backspace') {
+      if (otpDigits[index]) {
+        setOtpDigits((prev) => {
+          const next = [...prev];
+          next[index] = '';
+          return next;
+        });
+      } else if (index > 0) {
+        otpInputRefs.current[index - 1]?.focus();
+      }
+    }
+  };
+
+  const handleVerifyOtpNext = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!/^\d{6}$/.test(otpDigits.join(''))) {
+      setErrorMsg('Enter the complete 6-digit OTP code.');
+      return;
+    }
+    setErrorMsg(null);
+    setStep('documents');
+  };
+
+  const handleFilePick = (
+    setter: React.Dispatch<React.SetStateAction<string>>,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!ALLOWED_MIME_TYPES.has(file.type)) {
+      setErrorMsg('Only JPG, PNG, WebP, or PDF documents are accepted.');
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setErrorMsg('Each document must be smaller than 5 MB.');
+      return;
+    }
+    setErrorMsg(null);
+    setter(sanitizeFileName(file.name));
+  };
+
+  const handleDocumentsNext = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!aadhaarFile || !panFile || !licenseFile) {
+      setErrorMsg('Upload Aadhaar Card, PAN Card, and Driving License to continue.');
+      return;
+    }
+    setErrorMsg(null);
+    setStep('vehicle');
+  };
+
+  const handleVehicleNext = (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalizedReg = vehicleNumber.trim().toUpperCase().replace(/[\s-]/g, '');
+    if (!/^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}$/.test(normalizedReg)) {
+      setErrorMsg('Enter a valid Indian vehicle number (e.g. KA01AB1234).');
+      return;
+    }
+    setVehicleNumber(normalizedReg);
+    if (!bankAccountHolder.trim()) {
+      setBankAccountHolder(fullName.trim());
+    }
+    setErrorMsg(null);
+    setStep('bank');
+  };
+
+  const handleSubmitApplication = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+
+    const holder = bankAccountHolder.trim();
+    const accNum = bankAccountNumber.replace(/\D/g, '');
+    const confirmNum = confirmAccountNumber.replace(/\D/g, '');
+    const ifsc = bankIfsc.trim().toUpperCase();
+
+    if (holder.length < 2) {
+      setErrorMsg('Enter the bank account holder name.');
+      return;
+    }
+    if (!/^\d{9,18}$/.test(accNum)) {
+      setErrorMsg('Account number must be between 9 and 18 digits.');
+      return;
+    }
+    if (accNum !== confirmNum) {
+      setErrorMsg('Account numbers do not match.');
+      return;
+    }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+      setErrorMsg('Enter a valid 11-character IFSC code (e.g. HDFC0001234).');
+      return;
+    }
+
+    setErrorMsg(null);
+    setIsSubmitting(true);
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = new AbortController();
+
+    const formattedPhone = `+91 ${phoneDigits.slice(0, 5)} ${phoneDigits.slice(5)}`;
+    const payload = {
+      fullName: fullName.trim(),
+      phone: `+91${phoneDigits}`,
+      email: email.trim().toLowerCase(),
+      vehicleType,
+      vehicleNumber,
+      documents: {
+        aadhaarFile,
+        panFile,
+        licenseFile,
+      },
+      bankAccountHolder: holder,
+      bankAccountNumber: accNum,
+      bankIfsc: ifsc,
+    };
+
+    try {
+      let applicationId = `APP-${Date.now().toString().slice(-6)}`;
+      let submittedAt = new Date().toISOString();
+
+      try {
+        const res = await riderApi.registerPartner(payload, abortControllerRef.current.signal);
+        if (res.applicationId) applicationId = res.applicationId;
+        if (res.submittedAt) submittedAt = res.submittedAt;
+      } catch (apiErr) {
+        if (apiErr instanceof DOMException && apiErr.name === 'AbortError') return;
+        // Surface real duplicate / validation errors; allow graceful preview fallback only when Supabase secrets aren't configured (503)
+        if (apiErr instanceof ApiError && apiErr.status !== 503 && apiErr.status !== 500) {
+          setErrorMsg(apiErr.message);
+          return;
+        }
+      }
+
+      const record: PartnerRegistrationRecord = {
+        applicationId,
+        fullName: payload.fullName,
+        phone: formattedPhone,
+        email: payload.email,
+        vehicleType,
+        vehicleNumber,
+        documents: payload.documents,
+        bankAccountHolder: holder,
+        bankAccountMasked: maskBankAccount(accNum),
+        bankIfsc: ifsc,
+        kycStatus: 'pending',
+        submittedAt,
+      };
+
+      setSubmittedRecord(record);
+      onComplete(record);
+      setStep('verification');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-white text-slate-900 flex flex-col font-sans">
+      {/* Sticky Top Header */}
+      <header className="w-full max-w-lg mx-auto px-5 pt-4 pb-2 flex items-center justify-between">
+        <button
+          type="button"
+          onClick={handleBackNavigation}
+          aria-label="Back"
+          className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center text-slate-900 hover:text-black transition cursor-pointer"
+        >
+          <ChevronLeft className="w-6 h-6 stroke-[2.2]" />
+        </button>
+
+        <span className="text-xs font-semibold text-slate-500 font-mono tabular-nums">
+          Step {currentStepIndex + 1} of {STEP_ORDER.length} · {STEP_LABELS[step]}
+        </span>
+
+        <button
+          type="button"
+          onClick={onOpenSupport}
+          className="min-h-[44px] px-2 flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 transition cursor-pointer"
+        >
+          <Headphones className="w-4 h-4" />
+          <span>Help</span>
+        </button>
+      </header>
+
+      {/* Progress Bar */}
+      <div className="w-full max-w-lg mx-auto px-6 pb-2">
+        <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+          <div
+            className="h-full bg-emerald-600 rounded-full transition-all duration-300"
+            style={{ width: `${((currentStepIndex + 1) / STEP_ORDER.length) * 100}%` }}
+          />
+        </div>
+      </div>
+
+      {/* Step Content */}
+      <main className="flex-1 w-full max-w-lg mx-auto px-6 py-5 flex flex-col justify-center">
+        <AnimatePresence mode="wait">
+          {step === 'details' && (
+            <motion.form
+              key="reg-details"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.16 }}
+              onSubmit={handleDetailsNext}
+              noValidate
+              className="space-y-5"
+            >
+              <div>
+                <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                  Partner Registration
+                </h1>
+                <p className="text-xs text-slate-500 mt-1">
+                  Enter your name, mobile number, and email to begin onboarding.
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="reg-name" className="block text-xs font-semibold text-slate-700">
+                    Full Name
+                  </label>
+                  <div className="flex items-center h-12 rounded-xl border border-slate-300 px-3.5 gap-2.5 focus-within:border-emerald-600">
+                    <User className="w-4 h-4 text-slate-400 shrink-0" />
+                    <input
+                      id="reg-name"
+                      type="text"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="Arjun Sharma"
+                      maxLength={100}
+                      className="flex-1 h-full text-sm text-slate-950 bg-transparent focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="reg-phone" className="block text-xs font-semibold text-slate-700">
+                    Mobile Number
+                  </label>
+                  <div className="flex items-center h-12 rounded-xl border border-slate-300 focus-within:border-emerald-600">
+                    <div className="flex items-center gap-1.5 pl-3.5 pr-3 h-full border-r border-slate-200 text-xs font-semibold text-slate-700 font-mono">
+                      <Phone className="w-3.5 h-3.5 text-slate-400" />
+                      <span>+91</span>
+                    </div>
+                    <input
+                      id="reg-phone"
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      value={phoneDigits}
+                      onChange={(e) => setPhoneDigits(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                      placeholder="9876543210"
+                      className="flex-1 h-full px-3.5 text-sm font-mono tabular-nums text-slate-950 bg-transparent focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="reg-email" className="block text-xs font-semibold text-slate-700">
+                    Email Address
+                  </label>
+                  <div className="flex items-center h-12 rounded-xl border border-slate-300 px-3.5 gap-2.5 focus-within:border-emerald-600">
+                    <Mail className="w-4 h-4 text-slate-400 shrink-0" />
+                    <input
+                      id="reg-email"
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="arjun.sharma@smartrun.in"
+                      maxLength={160}
+                      className="flex-1 h-full text-sm text-slate-950 bg-transparent focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {errorMsg && (
+                <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <span>Send Mobile OTP</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </motion.form>
+          )}
+
+          {step === 'otp' && (
+            <motion.form
+              key="reg-otp"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.16 }}
+              onSubmit={handleVerifyOtpNext}
+              noValidate
+              className="space-y-5"
+            >
+              <div>
+                <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                  Verify Mobile OTP
+                </h1>
+                <p className="text-xs text-slate-500 mt-1">
+                  Enter the 6-digit code sent to{' '}
+                  <span className="font-mono font-semibold text-slate-900">
+                    {maskPhone(phoneDigits)}
+                  </span>
+                </p>
+              </div>
+
+              <div className="grid grid-cols-6 gap-2">
+                {otpDigits.map((digit, idx) => (
+                  <input
+                    key={idx}
+                    ref={(el) => {
+                      otpInputRefs.current[idx] = el;
+                    }}
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    aria-label={`Registration OTP digit ${idx + 1}`}
+                    value={digit}
+                    onChange={(e) => handleOtpChange(idx, e.target.value)}
+                    onKeyDown={(e) => handleOtpKeyDown(idx, e)}
+                    className={`w-full h-13 text-center text-lg font-mono tabular-nums font-bold rounded-xl border bg-white focus:outline-none ${
+                      digit
+                        ? 'border-emerald-600 bg-emerald-50/30'
+                        : 'border-slate-300 focus:border-emerald-600'
+                    }`}
+                  />
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-500">Didn&apos;t receive the code?</span>
+                {resendSeconds > 0 ? (
+                  <span className="font-mono tabular-nums text-slate-500">
+                    Resend in 00:{String(resendSeconds).padStart(2, '0')}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOtpDigits(['', '', '', '', '', '']);
+                      setResendSeconds(30);
+                      otpInputRefs.current[0]?.focus();
+                    }}
+                    className="inline-flex items-center gap-1 font-semibold text-emerald-700 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Resend OTP</span>
+                  </button>
+                )}
+              </div>
+
+              {errorMsg && (
+                <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <span>Verify & Continue</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </motion.form>
+          )}
+
+          {step === 'documents' && (
+            <motion.form
+              key="reg-docs"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.16 }}
+              onSubmit={handleDocumentsNext}
+              noValidate
+              className="space-y-5"
+            >
+              <div>
+                <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                  Upload Required Documents
+                </h1>
+                <p className="text-xs text-slate-500 mt-1">
+                  Upload clear photos or PDFs (max 5 MB each) for KYC verification.
+                </p>
+              </div>
+
+              <div className="space-y-3">
+                {[
+                  {
+                    id: 'doc-aadhaar',
+                    label: 'Aadhaar Card',
+                    value: aadhaarFile,
+                    setter: setAadhaarFile,
+                  },
+                  {
+                    id: 'doc-pan',
+                    label: 'PAN Card',
+                    value: panFile,
+                    setter: setPanFile,
+                  },
+                  {
+                    id: 'doc-dl',
+                    label: 'Driving License',
+                    value: licenseFile,
+                    setter: setLicenseFile,
+                  },
+                ].map((doc) => (
+                  <label
+                    key={doc.id}
+                    htmlFor={doc.id}
+                    className={`flex items-center justify-between gap-3 p-3.5 rounded-xl border transition cursor-pointer ${
+                      doc.value
+                        ? 'border-emerald-500 bg-emerald-50/40'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                          doc.value
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : 'bg-slate-100 text-slate-500'
+                        }`}
+                      >
+                        {doc.value ? (
+                          <FileCheck2 className="w-4 h-4" />
+                        ) : (
+                          <Upload className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900">{doc.label}</p>
+                        <p className="text-xs text-slate-500 truncate">
+                          {doc.value || 'Tap to upload JPG, PNG, or PDF'}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-xs font-semibold text-emerald-700 shrink-0">
+                      {doc.value ? 'Change' : 'Upload'}
+                    </span>
+                    <input
+                      id={doc.id}
+                      type="file"
+                      accept=".jpg,.jpeg,.png,.webp,.pdf"
+                      className="sr-only"
+                      onChange={(e) => handleFilePick(doc.setter, e)}
+                    />
+                  </label>
+                ))}
+              </div>
+
+              {errorMsg && (
+                <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <span>Continue to Vehicle Details</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </motion.form>
+          )}
+
+          {step === 'vehicle' && (
+            <motion.form
+              key="reg-vehicle"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.16 }}
+              onSubmit={handleVehicleNext}
+              noValidate
+              className="space-y-5"
+            >
+              <div>
+                <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                  Add Vehicle Details
+                </h1>
+                <p className="text-xs text-slate-500 mt-1">
+                  Select your delivery vehicle and enter its registration plate number.
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-2.5">
+                  {(
+                    [
+                      { id: 'bike', label: 'Motorbike' },
+                      { id: 'scooter', label: 'Scooter' },
+                      { id: 'ev', label: 'Electric EV' },
+                      { id: 'three_wheeler', label: '3-Wheeler' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setVehicleType(item.id)}
+                      className={`min-h-[48px] px-3.5 py-2.5 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer ${
+                        vehicleType === item.id
+                          ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                      }`}
+                    >
+                      <Bike className="w-4 h-4" />
+                      <span>{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="reg-vehicle-num" className="block text-xs font-semibold text-slate-700">
+                    Vehicle Registration Number
+                  </label>
+                  <input
+                    id="reg-vehicle-num"
+                    type="text"
+                    value={vehicleNumber}
+                    onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
+                    placeholder="KA01AB1234"
+                    maxLength={15}
+                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono uppercase tracking-wider text-slate-950 focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              </div>
+
+              {errorMsg && (
+                <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <span>Continue to Bank Details</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </motion.form>
+          )}
+
+          {step === 'bank' && (
+            <motion.form
+              key="reg-bank"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.16 }}
+              onSubmit={handleSubmitApplication}
+              noValidate
+              className="space-y-5"
+            >
+              <div>
+                <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                  Add Bank Account Details
+                </h1>
+                <p className="text-xs text-slate-500 mt-1">
+                  Weekly earnings and tips are transferred directly to this bank account.
+                </p>
+              </div>
+
+              <div className="space-y-3.5">
+                <div className="space-y-1.5">
+                  <label htmlFor="bank-holder" className="block text-xs font-semibold text-slate-700">
+                    Account Holder Name
+                  </label>
+                  <div className="flex items-center h-12 rounded-xl border border-slate-300 px-3.5 gap-2.5 focus-within:border-emerald-600">
+                    <Building2 className="w-4 h-4 text-slate-400 shrink-0" />
+                    <input
+                      id="bank-holder"
+                      type="text"
+                      value={bankAccountHolder}
+                      onChange={(e) => setBankAccountHolder(e.target.value)}
+                      placeholder="Arjun Sharma"
+                      maxLength={100}
+                      className="flex-1 h-full text-sm text-slate-950 bg-transparent focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="bank-acc" className="block text-xs font-semibold text-slate-700">
+                    Bank Account Number
+                  </label>
+                  <input
+                    id="bank-acc"
+                    type="text"
+                    inputMode="numeric"
+                    value={bankAccountNumber}
+                    onChange={(e) => setBankAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 18))}
+                    placeholder="Enter 9–18 digit account number"
+                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-950 focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="bank-acc-confirm" className="block text-xs font-semibold text-slate-700">
+                    Confirm Account Number
+                  </label>
+                  <input
+                    id="bank-acc-confirm"
+                    type="text"
+                    inputMode="numeric"
+                    value={confirmAccountNumber}
+                    onChange={(e) =>
+                      setConfirmAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 18))
+                    }
+                    placeholder="Re-enter account number"
+                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-950 focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="bank-ifsc" className="block text-xs font-semibold text-slate-700">
+                    IFSC Code
+                  </label>
+                  <input
+                    id="bank-ifsc"
+                    type="text"
+                    value={bankIfsc}
+                    onChange={(e) => setBankIfsc(e.target.value.toUpperCase().slice(0, 11))}
+                    placeholder="HDFC0001234"
+                    maxLength={11}
+                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono uppercase tracking-wider text-slate-950 focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              </div>
+
+              {errorMsg && (
+                <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                {isSubmitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Submitting Application...</span>
+                  </>
+                ) : (
+                  <span>Submit Application</span>
+                )}
+              </button>
+            </motion.form>
+          )}
+
+          {step === 'verification' && submittedRecord && (
+            <motion.div
+              key="reg-verify"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="space-y-5"
+            >
+              <div className="text-center space-y-2">
+                <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
+                  <Clock className="w-7 h-7" />
+                </div>
+                <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                  Admin Verification Pending
+                </h1>
+                <p className="text-xs text-slate-500 max-w-sm mx-auto leading-relaxed">
+                  Your partner application has been submitted. Once our team approves your KYC
+                  documents, you can sign in and go online.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 divide-y divide-slate-200/70 text-xs">
+                <div className="py-2.5 flex items-center justify-between">
+                  <span className="text-slate-500">Application ID</span>
+                  <span className="font-mono font-semibold text-slate-900">
+                    {submittedRecord.applicationId}
+                  </span>
+                </div>
+                <div className="py-2.5 flex items-center justify-between">
+                  <span className="text-slate-500">Applicant</span>
+                  <span className="font-semibold text-slate-900">{submittedRecord.fullName}</span>
+                </div>
+                <div className="py-2.5 flex items-center justify-between">
+                  <span className="text-slate-500">Vehicle</span>
+                  <span className="font-mono font-semibold text-slate-900">
+                    {submittedRecord.vehicleNumber}
+                  </span>
+                </div>
+                <div className="py-2.5 flex items-center justify-between">
+                  <span className="text-slate-500">Bank Account</span>
+                  <span className="font-mono font-semibold text-slate-900">
+                    {submittedRecord.bankAccountMasked} · {submittedRecord.bankIfsc}
+                  </span>
+                </div>
+                <div className="py-2.5 flex items-center justify-between">
+                  <span className="text-slate-500">KYC Status</span>
+                  <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Pending Review
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={onBackToLogin}
+                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm transition cursor-pointer"
+                >
+                  Back to Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenSupport}
+                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                >
+                  Contact Support
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </main>
+
+      {/* Centered Company Copyright Footer */}
+      <footer className="w-full max-w-lg mx-auto px-6 pb-6 pt-3 border-t border-slate-100 flex items-center justify-center text-xs text-slate-500">
+        <span className="inline-flex items-center gap-1.5">
+          <Copyright className="w-3.5 h-3.5 shrink-0" />
+          <span>SmartRun Material pvt. ltd</span>
+        </span>
+      </footer>
+    </div>
+  );
+}

@@ -102,6 +102,38 @@ export const riderApi = {
     return data;
   },
 
+  registerPartner(
+    payload: {
+      fullName: string;
+      phone: string;
+      email: string;
+      vehicleType: 'bike' | 'scooter' | 'ev' | 'three_wheeler';
+      vehicleNumber: string;
+      documents: {
+        aadhaarFile: string;
+        panFile: string;
+        licenseFile: string;
+      };
+      bankAccountHolder: string;
+      bankAccountNumber: string;
+      bankIfsc: string;
+    },
+    signal?: AbortSignal
+  ) {
+    return apiRequest<{
+      success: boolean;
+      applicationId: string;
+      kyc_status: 'pending' | 'verified' | 'rejected';
+      submittedAt: string;
+      message: string;
+    }>('/api/auth/register', {
+      method: 'POST',
+      body: payload,
+      skipAuth: true,
+      signal,
+    });
+  },
+
   logout() {
     setRiderAccessToken(null);
   },
@@ -135,6 +167,19 @@ export const riderApi = {
     }>('/api/orders', { signal });
   },
 
+  respondToOrder(orderId: string, action: 'accept' | 'reject', signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      orderId: string;
+      status: 'assigned' | 'rejected';
+      updatedAt: string;
+    }>(`/api/orders/${encodeURIComponent(orderId)}/accept`, {
+      method: 'POST',
+      body: { action },
+      signal,
+    });
+  },
+
   markPickedUp(orderId: string, signal?: AbortSignal) {
     return apiRequest<{
       success: boolean;
@@ -148,7 +193,12 @@ export const riderApi = {
     });
   },
 
-  completeDelivery(orderId: string, otp: string, signal?: AbortSignal) {
+  completeDelivery(
+    orderId: string,
+    otp: string,
+    options?: { proofUrl?: string; recipientName?: string },
+    signal?: AbortSignal
+  ) {
     return apiRequest<{
       success: boolean;
       orderId: string;
@@ -156,7 +206,11 @@ export const riderApi = {
       updatedAt: string;
     }>(`/api/orders/${encodeURIComponent(orderId)}/deliver`, {
       method: 'POST',
-      body: { otp },
+      body: {
+        otp,
+        ...(options?.proofUrl ? { proofUrl: options.proofUrl } : {}),
+        ...(options?.recipientName ? { recipientName: options.recipientName } : {}),
+      },
       signal,
     });
   },

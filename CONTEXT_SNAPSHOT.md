@@ -15,10 +15,11 @@
 ├── package.json                # Dependencies, dev/start/build/lint scripts
 ├── server.ts                   # Express API + Cloud Run probes + Vite dev middleware
 ├── src/
-│   ├── App.tsx                 # Locked Phase 1 UI + Profile sub-page & Login wiring
+│   ├── App.tsx                 # Locked Phase 1 UI + Profile sub-page, Login & Registration wiring
 │   ├── components/
 │   │   ├── LoginPage.tsx       # Responsive 2-step Phone OTP Rider Login screen
-│   │   └── profile/            # ProfileTabView + 7 dedicated simple sub-pages (Earning, Setting, Privacy, Terms, Rider Policy, Account Delete, Sign Out)
+│   │   ├── PartnerRegistrationPage.tsx # 6-step Partner Onboarding -> Admin Verification Pending
+│   │   └── profile/            # ProfileTabView + 9 dedicated sub-pages (Earning, Documents & KYC, Notifications, Setting, Policies, Account Delete, Sign Out)
 │   ├── index.css               # Tailwind CSS v4 entrypoint
 │   ├── main.tsx                # React DOM root render
 │   └── lib/
@@ -38,11 +39,11 @@
 
 ## 3. UI & Backend Status
 - **[LOCKED] Phase 1 UI (`src/App.tsx`):** Protected per `DO_NOT_TOUCH.md` (Top Nav, Online/Offline switch, Order blank canvas, Earnings 3-tier drilldown, My Shifts 5-day rolling strip + atmospheric slot sections + confirmation modal, Bottom Navbar).
-- **[COMPLETED] Redesigned Profile & Auth UI (`src/components/LoginPage.tsx`, `src/components/profile/*`):**
-  - Top Burgundy & White-Gold mixture profile hero with left circular avatar, user name, and vertical Contact Number, Email, D.O.B, and Address (automatic Demo details when signed out).
-  - Modular menu buttons (`Earning`, `Setting`, `Privacy Policy`, `Terms of Services`, `Rider Policy / Delivery Policy`, `Account Delete`, and a merged conditional Green `Sign In` / Red `Sign Out` button) — each with its own icon logo and dedicated simple page file in the codebase.
+- **[COMPLETED] Onboarding, Profile & Auth UI (`LoginPage.tsx`, `PartnerRegistrationPage.tsx`, `src/components/profile/*`):**
+  - Full 6-step Partner Registration (Name/Mobile/Email -> Mobile OTP -> KYC Documents -> Vehicle -> Bank Account -> Admin Verification Pending).
+  - Burgundy & White-Gold Profile hero (Demo fallback when logged out) + modular menu pages (`Earning`, `Documents & KYC`, `Notifications`, `Setting`, `Privacy Policy`, `Terms of Services`, `Rider Policy / Delivery Policy`, `Account Delete`, merged Green `Sign In` / Red `Sign Out`).
 - **[COMPLETED] Phase 2 Backend (`server.ts` + `src/lib/*`):**
-  - `POST /api/auth/login`, `requireRider` middleware + rate limiting, partner profile/status (KYC gate), orders/deliveries (max 5 OTP tries), location (online-only + 1/3s throttle), earnings, payouts, shifts.
+  - `POST /api/auth/login`, `POST /api/auth/register`, `requireRider` + rate limiting, partner profile/status (KYC gate), orders (`GET /api/orders`, `POST /api/orders/:id/accept`, `PATCH /api/orders/:id/status`, `POST /api/orders/:id/deliver` with optional proofUrl & max 5 OTP tries), location (online-only + 1/3s throttle), earnings, payouts, shifts.
 
 ## 4. Immediate Next Step
-Configure Cloud Run secrets (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `SESSION_SECRET`, `FIREBASE_SERVICE_ACCOUNT`) and attach live Firebase Web SDK Phone Auth token handoff to `LoginPage`.
+Configure Cloud Run secrets (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `SESSION_SECRET`, `FIREBASE_SERVICE_ACCOUNT`) and attach live Firebase Web SDK Phone Auth token handoff.

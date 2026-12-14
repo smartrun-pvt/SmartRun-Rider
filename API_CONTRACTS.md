@@ -225,3 +225,47 @@
   "updatedAt": "2026-12-05T06:15:00.000Z"
 }
 ```
+
+---
+
+## 8. Partner Registration & Order Accept / Proof Extensions
+
+### `POST /api/auth/register` (Rate-Limited, Public)
+- Submits a new rider onboarding application for Admin Verification (always forces `kyc_status: "pending"`, `is_active: false`, `is_online: false`).
+- **Request Body (Zod):**
+```json
+{
+  "fullName": "Arjun Sharma",
+  "phone": "+919876543210",
+  "email": "arjun.sharma@smartrun.in",
+  "vehicleType": "bike",
+  "vehicleNumber": "KA01AB1234",
+  "documents": {
+    "aadhaarFile": "aadhaar.pdf",
+    "panFile": "pan.pdf",
+    "licenseFile": "license.pdf"
+  },
+  "bankAccountHolder": "Arjun Sharma",
+  "bankAccountNumber": "123456789012",
+  "bankIfsc": "HDFC0001234"
+}
+```
+- **Response `201 Created`:**
+```json
+{
+  "success": true,
+  "applicationId": "partner_uuid",
+  "kyc_status": "pending",
+  "submittedAt": "2026-12-14T09:20:00.000Z",
+  "message": "Application submitted for admin verification."
+}
+```
+- **Conflict `409 Conflict`:** Phone number already registered.
+
+### `POST /api/orders/:id/accept` (`requireRider`)
+- **Request Body (Zod):** `{ "action": "accept" | "reject" }`
+- Requires `kyc_status === 'verified'` and `is_online === true` when `action === 'accept'`.
+- **Response `200 OK`:** `{ "success": true, "orderId": "...", "status": "assigned" | "rejected", "updatedAt": "..." }`
+
+### `POST /api/orders/:id/deliver` (`requireRider`, Optional Delivery Proof)
+- Accepts optional `proofUrl` (strictly `https://` URL, non-localhost) and optional `recipientName` alongside required `otp`.

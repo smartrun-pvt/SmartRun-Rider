@@ -4,21 +4,25 @@
 graph TD
     subgraph Client ["Client Layer (React 19 + Tailwind v4 + Motion)"]
         UI["Locked Phase 1 UI Shell (src/App.tsx)"]
-        PROFILE_UI["Modular Profile & 7 Sub-Pages (src/components/profile/*)<br/>Earning, Setting, Policies, Account Delete, Sign Out"]
+        PROFILE_UI["Modular Profile & 9 Sub-Pages (src/components/profile/*)<br/>Earning, Documents & KYC, Notifications, Setting, Policies, Delete, Sign Out"]
         LOGIN_UI["Rider Login Page (src/components/LoginPage.tsx)<br/>2-Step Phone + 6-Digit OTP Flow"]
+        REG_UI["Partner Registration (src/components/PartnerRegistrationPage.tsx)<br/>Details -> OTP -> Docs -> Vehicle -> Bank -> Admin Verification"]
         API_CLIENT["Typed API Client (src/lib/apiClient.ts)<br/>In-Memory Bearer Token + AbortController"]
         SB_CLIENT["Browser Supabase Client (src/lib/supabaseClient.ts)<br/>VITE_SUPABASE_ANON_KEY only"]
         UI --> PROFILE_UI
         PROFILE_UI --> LOGIN_UI
+        PROFILE_UI --> REG_UI
+        LOGIN_UI --> REG_UI
         UI --> API_CLIENT
         LOGIN_UI --> API_CLIENT
+        REG_UI --> API_CLIENT
     end
 
     subgraph CloudRun ["Google Cloud Run Container (Express + tsx — 0.0.0.0:$PORT)"]
         PROBES["GET /health & /healthz"]
         CORS["Strict Origin CORS + Security Headers"]
-        RL["express-rate-limit<br/>Global /api (120/min) + /api/auth/login (15/15m)"]
-        AUTH_LOGIN["POST /api/auth/login<br/>Verify Firebase Phone ID Token"]
+        RL["express-rate-limit<br/>Global /api (120/min) + /api/auth/* (15/15m)"]
+        AUTH_LOGIN["POST /api/auth/login & POST /api/auth/register<br/>Firebase Phone OTP + Server-Authoritative Pending KYC"]
         MW["requireRider Middleware<br/>supabase.auth.getUser -> delivery_partners"]
 
         CORS --> RL
@@ -27,7 +31,7 @@ graph TD
 
         MW --> R_ME["GET /api/partner/me"]
         MW --> R_STATUS["PUT /api/partner/status<br/>(KYC verified gate)"]
-        MW --> R_ORDERS["GET /api/orders<br/>PATCH /api/orders/:id/status<br/>POST /api/orders/:id/deliver (Max 5 OTP)"]
+        MW --> R_ORDERS["GET /api/orders<br/>POST /api/orders/:id/accept<br/>PATCH /api/orders/:id/status<br/>POST /api/orders/:id/deliver (OTP + Proof + Max 5)"]
         MW --> R_LOC["POST /api/location<br/>(Online only + Max 1/3s throttle)"]
         MW --> R_FIN["GET /api/earnings?range=<br/>GET /api/payouts"]
         MW --> R_SHIFTS["GET /api/shifts<br/>PUT /api/shifts/book"]

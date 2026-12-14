@@ -66,3 +66,11 @@
   2. `SUPABASE_SERVICE_ROLE_KEY`, `SESSION_SECRET`, and `FIREBASE_SERVICE_ACCOUNT` are server-only (`process.env`, no `VITE_` prefix); browser helper `src/lib/supabaseClient.ts` uses only `VITE_SUPABASE_ANON_KEY`.
   3. Non-wildcard origin-checked CORS on `/api` + `trust proxy` + `express-rate-limit` on all `/api` routes.
 
+### VULN-009: Registration Self-Approval, Malicious Document Filenames & Unsafe Proof URLs
+- **Attack Vector:** An attacker submits `POST /api/auth/register` attempting to inject `kyc_status: "verified"`, `is_active: true`, path-traversal filenames (`../../etc/passwd`), or `javascript:` / `http://127.0.0.1` URLs in `POST /api/orders/:id/deliver` `proofUrl`.
+- **Risk:** Bypassing admin KYC verification, logging sensitive bank/phone PII, or injecting unsafe URLs into delivery records.
+- **Defense Implemented:**
+  1. `POST /api/auth/register` strips unknown fields via strict Zod schema and hardcodes `kyc_status: 'pending'`, `is_active: false`, `is_online: false` server-side under `authRateLimiter`.
+  2. Document filenames are restricted to safe alphanumeric/dot/dash characters (`<= 120` chars) and client file picker validates MIME types (`JPG`, `PNG`, `WebP`, `PDF`) and `5 MB` max size; bank account numbers are masked (`••••1234`) in UI state and never logged.
+  3. `proofUrl` on `POST /api/orders/:id/deliver` enforces `https://` protocol and rejects `localhost`/`127.0.0.1`.
+

@@ -11,8 +11,11 @@ import {
   ChevronRight,
   CheckCircle2,
   User,
+  FileCheck2,
+  Bell,
 } from 'lucide-react';
 import type { SignedInRider } from '../LoginPage';
+import type { PartnerRegistrationRecord } from '../PartnerRegistrationPage';
 import { ProfileEarningPage } from './ProfileEarningPage';
 import { ProfileSettingsPage } from './ProfileSettingsPage';
 import { PrivacyPolicyPage } from './PrivacyPolicyPage';
@@ -20,10 +23,14 @@ import { TermsOfServicePage } from './TermsOfServicePage';
 import { RiderDeliveryPolicyPage } from './RiderDeliveryPolicyPage';
 import { AccountDeletePage } from './AccountDeletePage';
 import { SignOutPage } from './SignOutPage';
+import { DocumentsKycPage } from './DocumentsKycPage';
+import { NotificationsPage } from './NotificationsPage';
 
 export type ProfileSubPage =
   | 'main'
   | 'earning'
+  | 'documents'
+  | 'notifications'
   | 'setting'
   | 'privacy_policy'
   | 'terms_of_service'
@@ -35,6 +42,10 @@ export function getProfileSubPageTitle(subPage: ProfileSubPage): string {
   switch (subPage) {
     case 'earning':
       return 'Earning';
+    case 'documents':
+      return 'Documents & KYC';
+    case 'notifications':
+      return 'Notifications';
     case 'setting':
       return 'Setting';
     case 'privacy_policy':
@@ -69,9 +80,11 @@ function getInitials(name: string): string {
 
 interface ProfileTabViewProps {
   signedInRider: SignedInRider | null;
+  registrationRecord: PartnerRegistrationRecord | null;
   profileSubPage: ProfileSubPage;
   onSelectSubPage: (page: ProfileSubPage) => void;
   onOpenLogin: () => void;
+  onOpenRegister: () => void;
   onConfirmSignOut: () => void;
   onConfirmDeleteAccount: () => void;
   onOpenFullEarnings: () => void;
@@ -81,9 +94,11 @@ interface ProfileTabViewProps {
 
 export function ProfileTabView({
   signedInRider,
+  registrationRecord,
   profileSubPage,
   onSelectSubPage,
   onOpenLogin,
+  onOpenRegister,
   onConfirmSignOut,
   onConfirmDeleteAccount,
   onOpenFullEarnings,
@@ -113,6 +128,21 @@ export function ProfileTabView({
         onOpenFullEarnings={onOpenFullEarnings}
       />
     );
+  }
+
+  if (profileSubPage === 'documents') {
+    return (
+      <DocumentsKycPage
+        isLoggedIn={isLoggedIn}
+        kycStatus={signedInRider?.kycStatus ?? 'pending'}
+        registrationRecord={registrationRecord}
+        onStartRegistration={onOpenRegister}
+      />
+    );
+  }
+
+  if (profileSubPage === 'notifications') {
+    return <NotificationsPage />;
   }
 
   if (profileSubPage === 'setting') {
@@ -169,6 +199,20 @@ export function ProfileTabView({
       Icon: Wallet,
       iconBg: 'bg-amber-50',
       iconColor: 'text-[#8C5E35]',
+    },
+    {
+      id: 'documents',
+      label: 'Documents & KYC',
+      Icon: FileCheck2,
+      iconBg: 'bg-teal-50',
+      iconColor: 'text-teal-700',
+    },
+    {
+      id: 'notifications',
+      label: 'Notifications',
+      Icon: Bell,
+      iconBg: 'bg-indigo-50',
+      iconColor: 'text-indigo-700',
     },
     {
       id: 'setting',

@@ -8,6 +8,7 @@ import { verifyFirebaseIdToken } from './firebaseAdmin';
 import { createSupabaseAnonClient, getSupabaseAdmin } from './supabase';
 import { requireRider } from './authMiddleware';
 import {
+  acceptOrderBodySchema,
   deliverOrderBodySchema,
   earningsQuerySchema,
   formatZodError,
@@ -16,6 +17,7 @@ import {
   normalizePhoneVariants,
   orderIdParamSchema,
   orderStatusBodySchema,
+  partnerRegisterBodySchema,
   partnerStatusBodySchema,
   shiftBookBodySchema,
   shiftsQuerySchema,
@@ -520,6 +522,115 @@ export function createApiRouter(): Router {
   });
 
   // =========================================================================
+  // 1B. PARTNER REGISTRATION: POST /api/auth/register
+  // Creates a pending delivery_partners onboarding application for Admin Verification
+  // Server-authoritative: always sets kyc_status='pending', is_active=false, is_online=false
+  // =========================================================================
+  router.post('/auth/register', authRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = partnerRegisterBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid registration details',
+          details: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      const {
+        fullName,
+        phone,
+        email,
+        vehicleType,
+        vehicleNumber,
+        bankAccountHolder,
+        bankIfsc,
+      } = parsed.data;
+
+      const { e164, variants } = normalizePhoneVariants(phone);
+      const masked = maskPhone(e164);
+      const supabaseAdmin = getSupabaseAdmin();
+
+      const { data: existing, error: lookupError } = await supabaseAdmin
+        .from('delivery_partners')
+        .select('id, kyc_status, is_active')
+        .in('phone', variants)
+        .limit(1);
+
+      if (lookupError) {
+        logger.error('Failed checking existing partner during registration', {
+          phone: masked,
+          code: lookupError.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Failed to process partner registration',
+        });
+        return;
+      }
+
+      if (existing && existing.length > 0) {
+        const existingRow = existing[0] as { id: string; kyc_status?: string; is_active?: boolean };
+        res.status(409).json({
+          success: false,
+          error: 'A partner application with this mobile number already exists',
+          applicationId: existingRow.id,
+          kyc_status: existingRow.kyc_status ?? 'pending',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const { data: inserted, error: insertError } = await supabaseAdmin
+        .from('delivery_partners')
+        .insert({
+          name: fullName,
+          phone: e164,
+          email: email.toLowerCase(),
+          vehicle_type: vehicleType,
+          vehicle_number: vehicleNumber,
+          kyc_status: 'pending',
+          is_active: false,
+          is_online: false,
+          created_at: nowIso,
+        })
+        .select('id, kyc_status, created_at')
+        .single();
+
+      if (insertError) {
+        logger.error('Failed inserting partner registration application', {
+          phone: masked,
+          code: insertError.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Unable to submit registration right now. Please try again.',
+        });
+        return;
+      }
+
+      logger.info('Partner registration submitted for admin verification', {
+        partnerId: inserted?.id,
+        phone: masked,
+        vehicleType,
+        bankHolderInitials: bankAccountHolder.slice(0, 2).toUpperCase(),
+        bankIfscPrefix: bankIfsc.slice(0, 4),
+      });
+
+      res.status(201).json({
+        success: true,
+        applicationId: inserted?.id,
+        kyc_status: 'pending',
+        submittedAt: inserted?.created_at ?? nowIso,
+        message: 'Application submitted for admin verification.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
   // 2. PARTNER PROFILE: GET /api/partner/me
   // =========================================================================
   router.get('/partner/me', requireRider, (req: Request, res: Response) => {
@@ -627,6 +738,85 @@ export function createApiRouter(): Router {
   });
 
   // =========================================================================
+  // 4B. ACCEPT OR REJECT ORDER ALERT: POST /api/orders/:id/accept
+  // Body: { action: 'accept' | 'reject' }
+  // =========================================================================
+  router.post('/orders/:id/accept', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const paramParsed = orderIdParamSchema.safeParse(req.params);
+      if (!paramParsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid order id',
+          details: formatZodError(paramParsed.error),
+        });
+        return;
+      }
+
+      const bodyParsed = acceptOrderBodySchema.safeParse(req.body);
+      if (!bodyParsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid action payload. Expected "accept" or "reject".',
+          details: formatZodError(bodyParsed.error),
+        });
+        return;
+      }
+
+      const rider = req.rider!;
+      const { action } = bodyParsed.data;
+      const deliveryId = paramParsed.data.id;
+
+      if (action === 'accept' && (!rider.is_online || rider.kyc_status !== 'verified')) {
+        res.status(403).json({
+          success: false,
+          error: 'You must be verified and online to accept deliveries',
+        });
+        return;
+      }
+
+      const supabaseUser = req.supabaseUser!;
+      const rpcName = action === 'accept' ? 'rider_accept_delivery' : 'rider_reject_delivery';
+      const { data, error } = await callRpcWithParamFallback(
+        supabaseUser,
+        rpcName,
+        { p_delivery_id: deliveryId },
+        { delivery_id: deliveryId }
+      );
+
+      if (error) {
+        const lowerMsg = (error.message || '').toLowerCase();
+        const statusCode =
+          lowerMsg.includes('not found') || lowerMsg.includes('unavailable')
+            ? 404
+            : lowerMsg.includes('forbidden') || lowerMsg.includes('unauthorized')
+              ? 403
+              : 400;
+        logger.warn(`RPC ${rpcName} rejected`, {
+          partnerId: rider.id,
+          deliveryId,
+          code: error.code,
+        });
+        res.status(statusCode).json({
+          success: false,
+          error: error.message || `Could not ${action} delivery`,
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        orderId: deliveryId,
+        status: action === 'accept' ? 'assigned' : 'rejected',
+        updatedAt: new Date().toISOString(),
+        data: data ?? null,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
   // 5. MARK PICKED UP: PATCH /api/orders/:id/status
   // Body: { status: 'picked_up' } -> RPC rider_mark_picked_up as the rider
   // =========================================================================
@@ -723,7 +913,7 @@ export function createApiRouter(): Router {
 
       const riderId = req.rider!.id;
       const deliveryId = paramParsed.data.id;
-      const { otp } = bodyParsed.data;
+      const { otp, proofUrl, recipientName } = bodyParsed.data;
 
       const lockState = otpAttemptGuard.isLocked(riderId, deliveryId);
       if (lockState.locked) {
@@ -745,10 +935,17 @@ export function createApiRouter(): Router {
 
       try {
         const supabaseUser = req.supabaseUser!;
+        const primaryParams: Record<string, unknown> = {
+          p_delivery_id: deliveryId,
+          p_otp: otp,
+        };
+        if (proofUrl) primaryParams.p_proof_url = proofUrl;
+        if (recipientName) primaryParams.p_recipient_name = recipientName;
+
         const { data, error } = await callRpcWithParamFallback(
           supabaseUser,
           'rider_complete_delivery',
-          { p_delivery_id: deliveryId, p_otp: otp },
+          primaryParams,
           { delivery_id: deliveryId, otp }
         );
 

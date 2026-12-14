@@ -156,3 +156,12 @@ curl -sS -X PUT http://localhost:3000/api/shifts/book \
 - **Pass Criteria:**
   - Zero dead clicks across all 8 buttons; no double header when inside sub-pages.
   - High contrast legibility across the burgundy and white-gold hero section on mobile (375px) and desktop (1440px).
+
+### Test 9: Partner Registration 6-Step Onboarding, Documents & KYC, and Notifications
+- **Action:**
+  1. Open `Sign In` -> tap `Register as Partner` -> walk through all 6 steps: Basic Details -> Mobile OTP -> Upload Documents (test invalid file type rejection) -> Vehicle Details (test invalid plate rejection) -> Bank Account Details (test mismatched account numbers & invalid IFSC rejection) -> Submit Application -> Admin Verification Pending screen.
+  2. Open `Profile` -> `Documents & KYC`: verify KYC status (`Pending Admin Verification`), uploaded document filenames, vehicle plate, and masked bank account (`•••• •••• 1234`) appear accurately.
+  3. Open `Profile` -> `Notifications`: tap `Mark all read` and verify unread count clears to `All caught up`.
+  4. Send malformed `POST /api/auth/register` with invalid IFSC or path-traversal filename (`../secret.pdf`) -> verify `400 Bad Request` with Zod field errors.
+- **Pass Criteria:**
+  - Server always forces `kyc_status: 'pending'` and `is_active: false`; raw phone and bank account numbers never appear unmasked in logs.

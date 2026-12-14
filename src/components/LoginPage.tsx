@@ -13,6 +13,7 @@ import {
   Bike,
   Clock,
   Wallet,
+  Copyright,
 } from 'lucide-react';
 import { riderApi, ApiError } from '../lib/apiClient';
 
@@ -30,6 +31,7 @@ interface LoginPageProps {
   onBack: () => void;
   onLoginSuccess: (rider: SignedInRider) => void;
   onOpenSupport: () => void;
+  onOpenRegister?: () => void;
   initialPhone?: string;
 }
 
@@ -42,6 +44,7 @@ export function LoginPage({
   onBack,
   onLoginSuccess,
   onOpenSupport,
+  onOpenRegister,
   initialPhone = '',
 }: LoginPageProps) {
   const [step, setStep] = useState<'phone' | 'otp'>('phone');
@@ -349,13 +352,10 @@ export function LoginPage({
                 noValidate
                 className="space-y-6"
               >
-                <div className="space-y-2">
-                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 text-balance">
-                    Sign in to your partner account
+                <div>
+                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-950">
+                    Sign In
                   </h1>
-                  <p className="text-sm text-slate-500 leading-relaxed">
-                    Enter your registered 10-digit mobile number to receive a one-time verification code.
-                  </p>
                 </div>
 
                 {/* Mobile Number Field */}
@@ -421,6 +421,19 @@ export function LoginPage({
                     </>
                   )}
                 </button>
+
+                {onOpenRegister && (
+                  <div className="pt-1 text-center text-xs text-slate-500">
+                    <span>Not registered yet? </span>
+                    <button
+                      type="button"
+                      onClick={onOpenRegister}
+                      className="font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 cursor-pointer"
+                    >
+                      Register as Partner
+                    </button>
+                  </div>
+                )}
               </motion.form>
             ) : (
               <motion.form
@@ -542,16 +555,12 @@ export function LoginPage({
           </AnimatePresence>
         </main>
 
-        {/* Quiet Footer */}
-        <footer className="w-full max-w-md mx-auto px-6 pb-6 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-          <span>Registered partners only</span>
-          <button
-            type="button"
-            onClick={onOpenSupport}
-            className="font-semibold text-slate-700 hover:text-slate-950 transition cursor-pointer"
-          >
-            Contact support
-          </button>
+        {/* Centered Company Copyright Footer */}
+        <footer className="w-full max-w-md mx-auto px-6 pb-6 pt-3 border-t border-slate-100 flex items-center justify-center text-xs text-slate-500">
+          <span className="inline-flex items-center gap-1.5">
+            <Copyright className="w-3.5 h-3.5 shrink-0" />
+            <span>SmartRun Material pvt. ltd</span>
+          </span>
         </footer>
       </div>
     </div>

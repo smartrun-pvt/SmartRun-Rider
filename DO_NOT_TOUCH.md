@@ -178,9 +178,9 @@ The following files, components, and layout blocks have been verified, styled ac
 - **Locked Properties:**
   - **Responsive 2-Step Phone OTP Login (`src/components/LoginPage.tsx`):**
     - Full-screen mobile layout + 12-column desktop split panel (`lg:grid-cols-12` with `bg-slate-950` partner value panel on left and clean white OTP form on right).
-    - Step 1: `+91` 10-digit Indian mobile number validation (`^[6-9]\d{9}$`), numeric sanitization, and `Send OTP` CTA.
+    - Step 1: Clean `Sign In` heading (no subtitle paragraph), `+91` 10-digit Indian mobile number validation (`^[6-9]\d{9}$`), numeric sanitization, and `Send OTP` CTA.
     - Step 2: 6 individual OTP digit boxes with auto-advance, Backspace/Arrow keyboard navigation, full-code paste support, masked phone display with `Change` trigger, 30s resend countdown, and `Verify & Sign In` CTA wired to `riderApi.loginWithFirebaseToken`.
-    - Tailless `ChevronLeft` back button and `Help` / `Contact support` triggers wired to the 24/7 Customer Support modal.
+    - Tailless `ChevronLeft` back button, top `Help` trigger wired to the 24/7 Customer Support modal, and centered copyright footer displaying copyright logo + `SmartRun Material pvt. ltd` only.
   - **Profile Section 1 — Burgundy & White-Gold Mixture Hero (`src/components/profile/ProfileTabView.tsx`):**
     - Placed directly below the sticky `Profile` header.
     - Burgundy & champagne white-gold gradient/sheen background with white-gold ring left profile avatar.

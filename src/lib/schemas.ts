@@ -56,11 +56,73 @@ export const orderStatusBodySchema = z.object({
   status: z.literal('picked_up'),
 });
 
+export const acceptOrderBodySchema = z.object({
+  action: z.enum(['accept', 'reject']),
+});
+
+const safeDocumentNameSchema = z
+  .string()
+  .trim()
+  .min(1, 'Document filename is required')
+  .max(120)
+  .regex(/^[a-zA-Z0-9._\-\s]+$/, 'Invalid document filename');
+
+export const partnerRegisterBodySchema = z.object({
+  fullName: z.string().trim().min(2, 'Full name is required').max(100),
+  phone: z
+    .string()
+    .trim()
+    .transform((v) => v.replace(/[\s()-]/g, ''))
+    .refine(
+      (v) => /^(\+91)?[6-9]\d{9}$/.test(v),
+      'Enter a valid 10-digit Indian mobile number'
+    ),
+  email: z.string().trim().email('Enter a valid email address').max(160),
+  vehicleType: z.enum(['bike', 'scooter', 'ev', 'three_wheeler']),
+  vehicleNumber: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase().replace(/[\s-]/g, ''))
+    .refine(
+      (v) => /^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}$/.test(v),
+      'Enter a valid Indian vehicle registration number (e.g. KA01AB1234)'
+    ),
+  documents: z.object({
+    aadhaarFile: safeDocumentNameSchema,
+    panFile: safeDocumentNameSchema,
+    licenseFile: safeDocumentNameSchema,
+  }),
+  bankAccountHolder: z.string().trim().min(2, 'Account holder name is required').max(100),
+  bankAccountNumber: z
+    .string()
+    .trim()
+    .regex(/^\d{9,18}$/, 'Account number must be 9 to 18 digits'),
+  bankIfsc: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .refine((v) => /^[A-Z]{4}0[A-Z0-9]{6}$/.test(v), 'Enter a valid 11-character IFSC code'),
+});
+
 export const deliverOrderBodySchema = z.object({
   otp: z
     .string()
     .trim()
     .regex(/^\d{4,8}$/, 'OTP must be a 4 to 8 digit numeric code'),
+  proofUrl: z
+    .string()
+    .trim()
+    .max(2048)
+    .refine((val) => {
+      try {
+        const u = new URL(val);
+        return u.protocol === 'https:' && !['localhost', '127.0.0.1'].includes(u.hostname);
+      } catch {
+        return false;
+      }
+    }, 'Delivery proof URL must be a valid HTTPS link')
+    .optional(),
+  recipientName: z.string().trim().min(1).max(100).optional(),
 });
 
 export const locationBodySchema = z.object({
