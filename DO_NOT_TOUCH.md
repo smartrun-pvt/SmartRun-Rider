@@ -174,6 +174,28 @@ The following files, components, and layout blocks have been verified, styled ac
     - Action buttons: "Confirm" (emerald `bg-emerald-600 hover:bg-emerald-700 text-white font-medium`) or "Cancel" (red `bg-red-500 hover:bg-red-600 text-white font-medium`) if already booked, plus "Dismiss" (`text-black font-normal`).
     - Animated feedback toast confirming slot updates.
 
+### K. Rider Login Page & Redesigned Modular Profile (`src/components/LoginPage.tsx`, `src/components/profile/*`)
+- **Locked Properties:**
+  - **Responsive 2-Step Phone OTP Login (`src/components/LoginPage.tsx`):**
+    - Full-screen mobile layout + 12-column desktop split panel (`lg:grid-cols-12` with `bg-slate-950` partner value panel on left and clean white OTP form on right).
+    - Step 1: `+91` 10-digit Indian mobile number validation (`^[6-9]\d{9}$`), numeric sanitization, and `Send OTP` CTA.
+    - Step 2: 6 individual OTP digit boxes with auto-advance, Backspace/Arrow keyboard navigation, full-code paste support, masked phone display with `Change` trigger, 30s resend countdown, and `Verify & Sign In` CTA wired to `riderApi.loginWithFirebaseToken`.
+    - Tailless `ChevronLeft` back button and `Help` / `Contact support` triggers wired to the 24/7 Customer Support modal.
+  - **Profile Section 1 — Burgundy & White-Gold Mixture Hero (`src/components/profile/ProfileTabView.tsx`):**
+    - Placed directly below the sticky `Profile` header.
+    - Burgundy & champagne white-gold gradient/sheen background with white-gold ring left profile avatar.
+    - Right of avatar: User Name followed vertically one by one by Contact Number, Email, D.O.B, and Address.
+    - Automatically displays Demo details (`Demo Rider`, `+91 90000 00000`, `demo.rider@smartrun.in`, `01 Jan 1998`, `100 Feet Road, Indiranagar, Bengaluru`) when not signed in.
+  - **Profile Section 2 — Modular Menu & Dedicated Sub-Pages (`src/components/profile/*`):**
+    - Ordered buttons with individual logos, each wired to its own dedicated file and simple sub-page (with tailless `ChevronLeft` header back navigation):
+      1. `Earning` (`ProfileEarningPage.tsx`)
+      2. `Setting` (`ProfileSettingsPage.tsx`)
+      3. `Privacy Policy` (`PrivacyPolicyPage.tsx`)
+      4. `Terms of Services` (`TermsOfServicePage.tsx`)
+      5. `Rider Policy / Delivery Policy` (`RiderDeliveryPolicyPage.tsx`)
+      6. `Account Delete` (`AccountDeletePage.tsx` — requires typing `DELETE` when logged in)
+      7. Single merged auth button with icon logo: displays Green `Sign In` (`LoginPage.tsx`) when logged out and Red `Sign Out` (`SignOutPage.tsx`) when logged in.
+
 ---
 
 ## 2. Infrastructure & Configuration Locks

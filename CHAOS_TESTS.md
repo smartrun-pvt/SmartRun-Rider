@@ -133,3 +133,26 @@ curl -sS -X PUT http://localhost:3000/api/shifts/book \
 - **Pass Criteria:**
   - Clean UI presentation with high contrast readability.
   - Toggling dates in the 5-day rolling strip preserves date-specific booked slot states.
+
+### Test 7: Login Page Input Fuzzing & Profile Sign In / Sign Out Safety
+- **Action:**
+  1. Navigate to `Profile` tab and tap `Sign Out` -> tap `Sign Out` in confirmation modal.
+  2. Verify session status changes to `Signed out`, `Sign Out` button becomes disabled, and partner `Online/Offline` switch on `Order` tab resets to `Offline`.
+  3. Tap `Sign In` in `Profile` tab -> verify full-screen `LoginPage` opens without bottom nav overlap.
+  4. Attempt pasting non-numeric characters (`abc!@#<script>`) and short numbers (`12345`) into the mobile number field.
+  5. Enter a valid 10-digit number (`9876543210`), tap `Send OTP`, paste a 6-digit code (`482910`) into box 1, verify auto-fill across all 6 boxes, and tap `Verify & Sign In`.
+  6. Tap `Help` / `Contact support` from `LoginPage` and confirm the 24/7 Partner Customer Care modal opens cleanly.
+- **Pass Criteria:**
+  - Non-numeric characters are stripped; invalid numbers block submission with an inline alert.
+  - Double-clicking `Send OTP` or `Verify & Sign In` never triggers duplicate submissions (`isSubmitting` lock).
+  - Signing out immediately clears in-memory auth tokens (`riderApi.logout()`) with zero tokens persisted in `localStorage`/`sessionStorage`.
+
+### Test 8: Redesigned Profile Demo Fallback & Modular Sub-Page Navigation
+- **Action:**
+  1. Open `Profile` tab while signed out: verify top Burgundy & White-Gold card shows Demo Name (`Demo Rider`), Demo Number (`+91 90000 00000`), Demo Email, Demo D.O.B, and Demo Address in a vertical stack beside the left avatar.
+  2. Open each button in Section 2 (`Earning`, `Setting`, `Privacy Policy`, `Terms of Services`, `Rider Policy / Delivery Policy`, `Account Delete`, red `Sign Out`) and verify each opens its own dedicated simple page with a tailless back arrow returning cleanly to Profile.
+  3. Tap green `Sign In`, complete OTP login with a valid number (`9876543210`), and verify the Profile hero updates from Demo details to the signed-in rider's name and phone.
+  4. Open `Account Delete`: verify the delete button stays disabled until exact `DELETE` is typed, and submitting clears the session, switches partner `Offline`, and restores Demo details.
+- **Pass Criteria:**
+  - Zero dead clicks across all 8 buttons; no double header when inside sub-pages.
+  - High contrast legibility across the burgundy and white-gold hero section on mobile (375px) and desktop (1440px).

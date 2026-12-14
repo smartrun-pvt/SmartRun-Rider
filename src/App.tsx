@@ -25,6 +25,13 @@ import {
   Sunset,
   Sparkles,
 } from 'lucide-react';
+import { LoginPage, type SignedInRider } from './components/LoginPage';
+import {
+  ProfileTabView,
+  getProfileSubPageTitle,
+  type ProfileSubPage,
+} from './components/profile/ProfileTabView';
+import { riderApi } from './lib/apiClient';
 
 export type TabType = 'order' | 'earning' | 'my_shifts' | 'profile';
 export type OrderCategory = 'new_order' | 'delivered';
@@ -2098,6 +2105,56 @@ export default function App() {
   const [orders, setOrders] = useState<Order[]>(INITIAL_ORDERS);
   const [isSupportOpen, setIsSupportOpen] = useState<boolean>(false);
 
+  // Rider authentication & Profile sub-page states (starts signed out -> Demo details shown)
+  const [isLoginPageOpen, setIsLoginPageOpen] = useState<boolean>(false);
+  const [signedInRider, setSignedInRider] = useState<SignedInRider | null>(null);
+  const [profileSubPage, setProfileSubPage] = useState<ProfileSubPage>('main');
+  const [profileToastMsg, setProfileToastMsg] = useState<string | null>(null);
+  const profileToastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (profileToastTimerRef.current !== null) {
+        window.clearTimeout(profileToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showProfileToast = (message: string) => {
+    if (profileToastTimerRef.current !== null) {
+      window.clearTimeout(profileToastTimerRef.current);
+    }
+    setProfileToastMsg(message);
+    profileToastTimerRef.current = window.setTimeout(() => {
+      setProfileToastMsg(null);
+      profileToastTimerRef.current = null;
+    }, 3200);
+  };
+
+  const handleLoginSuccess = (rider: SignedInRider) => {
+    setSignedInRider(rider);
+    setIsLoginPageOpen(false);
+    setActiveTab('profile');
+    setProfileSubPage('main');
+    showProfileToast(`Signed in as ${rider.name}`);
+  };
+
+  const handleConfirmSignOut = () => {
+    riderApi.logout();
+    setIsOnline(false);
+    setSignedInRider(null);
+    setProfileSubPage('main');
+    showProfileToast('Signed out successfully');
+  };
+
+  const handleConfirmDeleteAccount = () => {
+    riderApi.logout();
+    setIsOnline(false);
+    setSignedInRider(null);
+    setProfileSubPage('main');
+    showProfileToast('Account deletion submitted and signed out');
+  };
+
   // Earning feature states
   const [earningSubPage, setEarningSubPage] = useState<
     'main' | 'incentives' | 'rate_card' | 'week_details' | 'payout_history' | 'detail_item'
@@ -2262,8 +2319,17 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50/50 text-slate-900 flex flex-col font-sans selection:bg-slate-100 selection:text-slate-900">
-      {/* Top Sticky Header */}
-      <header className="sticky top-0 z-40 w-full bg-white/95 backdrop-blur-md border-b border-slate-200/80 transition-colors">
+      {isLoginPageOpen ? (
+        <LoginPage
+          onBack={() => setIsLoginPageOpen(false)}
+          onLoginSuccess={handleLoginSuccess}
+          onOpenSupport={() => setIsSupportOpen(true)}
+          initialPhone={signedInRider?.phone}
+        />
+      ) : (
+        <>
+          {/* Top Sticky Header */}
+          <header className="sticky top-0 z-40 w-full bg-white/95 backdrop-blur-md border-b border-slate-200/80 transition-colors">
         {/* Row 1: Online/Offline Switch & Customer Support (Only in Order Page), Text Heading on Other Pages */}
         {activeTab === 'order' ? (
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between">
@@ -2367,6 +2433,21 @@ export default function App() {
               {getEarningHeaderTitle()}
             </h1>
           </div>
+        ) : activeTab === 'profile' && profileSubPage !== 'main' ? (
+          /* Profile sub-page header with tailless arrow back button and left-aligned title */
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setProfileSubPage('main')}
+              aria-label="Back"
+              className="p-1 -ml-1 text-slate-800 hover:text-black transition cursor-pointer shrink-0"
+            >
+              <ChevronLeft className="w-6 h-6 stroke-[2.2]" />
+            </button>
+            <h1 className="text-sm sm:text-base font-bold text-slate-900 tracking-tight text-left truncate">
+              {getProfileSubPageTitle(profileSubPage)}
+            </h1>
+          </div>
         ) : (
           /* For other pages (Earning main, My Shifts, Profile): Only show text as heading */
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-center">
@@ -2463,75 +2544,22 @@ export default function App() {
           <div className="min-h-[50vh]" />
         )}
 
-        {/* Profile Tab View */}
+        {/* Profile Tab View (Redesigned Burgundy & White-Gold Hero + Modular Pages) */}
         {activeTab === 'profile' && (
-          <div className="space-y-4 max-w-xl mx-auto pt-2">
-            <div className="bg-white rounded-2xl border border-slate-200/90 p-5 shadow-xs">
-              <div className="flex items-center gap-3.5">
-                <div className="w-12 h-12 rounded-xl bg-slate-900 text-white flex items-center justify-center font-bold text-lg shadow-xs">
-                  <Store className="w-6 h-6 text-white" />
-                </div>
-                <div>
-                  <h2 className="text-base font-bold text-slate-900">
-                    Smartrun Kitchen
-                  </h2>
-                  <p className="text-xs text-slate-500 flex items-center gap-1 mt-0.5">
-                    <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                    Indiranagar, Bengaluru • ID: PTR-9921448
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 mt-4 pt-4 border-t border-slate-100 text-xs">
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-100">
-                  <span className="text-[10px] text-slate-500 font-medium block">
-                    Operating Status
-                  </span>
-                  <span
-                    className={`font-semibold ${
-                      isOnline ? 'text-emerald-600' : 'text-red-500'
-                    }`}
-                  >
-                    {isOnline ? '● Accepting Orders' : '○ Offline'}
-                  </span>
-                </div>
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-100">
-                  <span className="text-[10px] text-slate-500 font-medium block">
-                    Today&apos;s Revenue
-                  </span>
-                  <span className="font-semibold text-slate-900">₹3,095</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="bg-white rounded-2xl border border-slate-200/90 divide-y divide-slate-100 shadow-xs text-xs overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setIsSupportOpen(true)}
-                className="w-full flex items-center justify-between p-4 hover:bg-slate-50 text-left transition"
-              >
-                <div className="flex items-center gap-3 text-slate-700">
-                  <Headphones className="w-4 h-4 text-slate-500" />
-                  <span className="font-medium">Restaurant Partner Support</span>
-                </div>
-                <ChevronRight className="w-4 h-4 text-slate-400" />
-              </button>
-              <div className="flex items-center justify-between p-4 text-slate-700">
-                <div className="flex items-center gap-3">
-                  <Calendar className="w-4 h-4 text-slate-500" />
-                  <span className="font-medium">Opening Hours</span>
-                </div>
-                <span className="text-slate-500 font-medium">10:00 AM - 11:30 PM</span>
-              </div>
-              <div className="flex items-center justify-between p-4 text-slate-700">
-                <div className="flex items-center gap-3">
-                  <AlertCircle className="w-4 h-4 text-slate-500" />
-                  <span className="font-medium">App Version</span>
-                </div>
-                <span className="text-slate-400 font-mono text-[11px]">v2.4.0 (Cloud Run)</span>
-              </div>
-            </div>
-          </div>
+          <ProfileTabView
+            signedInRider={signedInRider}
+            profileSubPage={profileSubPage}
+            onSelectSubPage={setProfileSubPage}
+            onOpenLogin={() => setIsLoginPageOpen(true)}
+            onConfirmSignOut={handleConfirmSignOut}
+            onConfirmDeleteAccount={handleConfirmDeleteAccount}
+            onOpenFullEarnings={() => {
+              setProfileSubPage('main');
+              setActiveTab('earning');
+            }}
+            onOpenSupport={() => setIsSupportOpen(true)}
+            profileToastMsg={profileToastMsg}
+          />
         )}
 
         {/* Earning Tab View (Complete Delivery Partner Design in All Capitals) */}
@@ -3303,7 +3331,10 @@ export default function App() {
           {/* 4. Profile Tab Button */}
           <button
             type="button"
-            onClick={() => setActiveTab('profile')}
+            onClick={() => {
+              setActiveTab('profile');
+              setProfileSubPage('main');
+            }}
             className="relative flex flex-col items-center justify-center h-full w-full py-1 text-center select-none group transition-colors duration-200 cursor-pointer"
           >
             <User
@@ -3325,6 +3356,8 @@ export default function App() {
           </button>
         </div>
       </nav>
+        </>
+      )}
 
       {/* Customer Support Modal */}
       <AnimatePresence>

@@ -3,10 +3,15 @@
 ```mermaid
 graph TD
     subgraph Client ["Client Layer (React 19 + Tailwind v4 + Motion)"]
-        UI["Locked Phase 1 UI (src/App.tsx)"]
+        UI["Locked Phase 1 UI Shell (src/App.tsx)"]
+        PROFILE_UI["Modular Profile & 7 Sub-Pages (src/components/profile/*)<br/>Earning, Setting, Policies, Account Delete, Sign Out"]
+        LOGIN_UI["Rider Login Page (src/components/LoginPage.tsx)<br/>2-Step Phone + 6-Digit OTP Flow"]
         API_CLIENT["Typed API Client (src/lib/apiClient.ts)<br/>In-Memory Bearer Token + AbortController"]
         SB_CLIENT["Browser Supabase Client (src/lib/supabaseClient.ts)<br/>VITE_SUPABASE_ANON_KEY only"]
+        UI --> PROFILE_UI
+        PROFILE_UI --> LOGIN_UI
         UI --> API_CLIENT
+        LOGIN_UI --> API_CLIENT
     end
 
     subgraph CloudRun ["Google Cloud Run Container (Express + tsx — 0.0.0.0:$PORT)"]
