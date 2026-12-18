@@ -176,11 +176,13 @@ The following files, components, and layout blocks have been verified, styled ac
 
 ### K. Rider Login Page & Redesigned Modular Profile (`src/components/LoginPage.tsx`, `src/components/profile/*`)
 - **Locked Properties:**
-  - **Responsive 2-Step Phone OTP Login (`src/components/LoginPage.tsx`):**
-    - Full-screen mobile layout + 12-column desktop split panel (`lg:grid-cols-12` with `bg-slate-950` partner value panel on left and clean white OTP form on right).
-    - Step 1: Clean `Sign In` heading (no subtitle paragraph), `+91` 10-digit Indian mobile number validation (`^[6-9]\d{9}$`), numeric sanitization, and `Send OTP` CTA.
-    - Step 2: 6 individual OTP digit boxes with auto-advance, Backspace/Arrow keyboard navigation, full-code paste support, masked phone display with `Change` trigger, 30s resend countdown, and `Verify & Sign In` CTA wired to `riderApi.loginWithFirebaseToken`.
-    - Tailless `ChevronLeft` back button, top `Help` trigger wired to the 24/7 Customer Support modal, and centered copyright footer displaying copyright logo + `SmartRun Material pvt. ltd` only.
+  - **Responsive 2-Step Phone OTP Login (`src/components/LoginPage.tsx`, route `/login`):**
+    - Mounted at `/login` (`window.history` & `popstate` synchronized in `src/App.tsx`; `PartnerRegistrationPage` mounted at `/register`).
+    - Responsive Yellow & White background split: on mobile (`< lg`), top yellow area (`section`) stays `fixed` (`h-[42svh]`) while the curved bottom white panel (`rounded-t-[32px]`) slides/scrolls smoothly above the soft keyboard (`visualViewport` + `scrollIntoView`); on large screens (`lg:`+), cross-diagonal yellow/white split via CSS `clipPath`.
+    - Yellow Brand Section: Rider `Bike` emblem at start next to `SmartRun Rider` rendered in `'Baloo 2'` with layered glowing neon text effect behind the letters.
+    - Step 1 (White Section): `Mobile Number` label, horizontal underline-only input (`Phone` icon + `+91` + numeric input with automatic leading-`0` and `+91` stripping for autofill), progressive `Send OTP` CTA (starts grey, letters turn black one-by-one as digits are typed, entire button turns yellow `#FACC15` when 10 valid digits are entered), three policy acknowledgment lines (`Agree All`, `Agree to Rider Policy`, `Agree to our Terms of Service and Privacy Policy`) with inline modal viewers (`Agree to our policy.` warning + 1-round sequential pink border blink `1->2->3` settling into a steady pink border glow), and `Not registered yet?` / `Register as Partner` link.
+    - Step 2: 6 individual OTP digit boxes with auto-advance, Backspace/Arrow keyboard navigation, full-code paste support, masked phone display with `Change` trigger, 30s resend countdown, and `Verify & Sign In` CTA wired to Firebase Phone Auth + `riderApi.loginWithFirebaseToken`.
+    - Tailless `ChevronLeft` back button, top `Help` trigger wired to the 24/7 Customer Support modal, and centered copyright footer displaying copyright logo + `2026 SmartRun Material Pvt. Ltd.` only.
   - **Profile Section 1 — Burgundy & White-Gold Mixture Hero (`src/components/profile/ProfileTabView.tsx`):**
     - Placed directly below the sticky `Profile` header.
     - Burgundy & champagne white-gold gradient/sheen background with white-gold ring left profile avatar.

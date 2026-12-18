@@ -36,7 +36,6 @@ import {
   type ProfileSubPage,
 } from './components/profile/ProfileTabView';
 import { INITIAL_NOTIFICATIONS } from './components/profile/NotificationsPage';
-import { OnboardingFlow } from './components/OnboardingFlow';
 import { OrderWorkflowView } from './components/OrderWorkflowView';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { riderApi, ApiError, getRiderAccessToken } from './lib/apiClient';
@@ -2115,12 +2114,23 @@ function MonthEarningsInsideView({
   );
 }
 
+function getNormalizedPathname(): string {
+  if (typeof window === 'undefined') return '/';
+  return window.location.pathname.replace(/\/+$/, '') || '/';
+}
+
+function navigateToPath(path: '/' | '/login' | '/register', replace = false): void {
+  if (typeof window === 'undefined') return;
+  if (getNormalizedPathname() !== path) {
+    if (replace) {
+      window.history.replaceState(null, '', path);
+    } else {
+      window.history.pushState(null, '', path);
+    }
+  }
+}
+
 export default function App() {
-  const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    const params = new URLSearchParams(window.location.search);
-    return params.get('autostart') !== '1';
-  });
   const [activeTab, setActiveTab] = useState<TabType>('order');
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [onlineStatusNotice, setOnlineStatusNotice] = useState<string | null>(null);
@@ -2146,9 +2156,13 @@ export default function App() {
   );
   const [isSupportOpen, setIsSupportOpen] = useState<boolean>(false);
 
-  // Rider authentication & Profile sub-page states (starts signed out -> Demo details shown)
-  const [isLoginPageOpen, setIsLoginPageOpen] = useState<boolean>(false);
-  const [isRegisterPageOpen, setIsRegisterPageOpen] = useState<boolean>(false);
+  // Rider authentication & Profile sub-page states (starts signed out -> Demo details shown; supports /login and /register)
+  const [isLoginPageOpen, setIsLoginPageOpen] = useState<boolean>(
+    () => getNormalizedPathname() === '/login'
+  );
+  const [isRegisterPageOpen, setIsRegisterPageOpen] = useState<boolean>(
+    () => getNormalizedPathname() === '/register'
+  );
   const [signedInRider, setSignedInRider] = useState<SignedInRider | null>(null);
   const [registrationRecord, setRegistrationRecord] = useState<PartnerRegistrationRecord | null>(null);
   const [profileSubPage, setProfileSubPage] = useState<ProfileSubPage>('main');
@@ -2256,7 +2270,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const handlePopState = () => {
+      const path = getNormalizedPathname();
+      setIsLoginPageOpen(path === '/login');
+      setIsRegisterPageOpen(path === '/register');
+    };
+    window.addEventListener('popstate', handlePopState);
     return () => {
+      window.removeEventListener('popstate', handlePopState);
       if (profileToastTimerRef.current !== null) {
         window.clearTimeout(profileToastTimerRef.current);
       }
@@ -2276,10 +2297,11 @@ export default function App() {
 
   const handleLoginSuccess = (rider: SignedInRider) => {
     setSignedInRider(rider);
-    setShowOnboarding(false);
     setIsLoginPageOpen(false);
+    setIsRegisterPageOpen(false);
     setActiveTab('order');
     setProfileSubPage('main');
+    navigateToPath('/', true);
     showProfileToast(`Signed in as ${rider.name}`);
   };
 
@@ -2474,6 +2496,7 @@ export default function App() {
           onBackToLogin={() => {
             setIsRegisterPageOpen(false);
             setIsLoginPageOpen(true);
+            navigateToPath('/login');
           }}
           onComplete={(record) => {
             setRegistrationRecord(record);
@@ -2486,28 +2509,26 @@ export default function App() {
           }}
           onEnterDashboard={() => {
             setIsRegisterPageOpen(false);
-            setShowOnboarding(false);
+            setIsLoginPageOpen(false);
             setActiveTab('order');
+            navigateToPath('/');
           }}
           onOpenSupport={() => setIsSupportOpen(true)}
         />
       ) : isLoginPageOpen ? (
         <LoginPage
-          onBack={() => setIsLoginPageOpen(false)}
+          onBack={() => {
+            setIsLoginPageOpen(false);
+            navigateToPath('/');
+          }}
           onLoginSuccess={handleLoginSuccess}
           onOpenSupport={() => setIsSupportOpen(true)}
           onOpenRegister={() => {
             setIsLoginPageOpen(false);
             setIsRegisterPageOpen(true);
+            navigateToPath('/register');
           }}
           initialPhone={signedInRider?.phone}
-        />
-      ) : showOnboarding && !signedInRider ? (
-        <OnboardingFlow
-          onSelectLogin={() => setIsLoginPageOpen(true)}
-          onSelectRegister={() => setIsRegisterPageOpen(true)}
-          onContinueToDashboard={() => setShowOnboarding(false)}
-          onOpenSupport={() => setIsSupportOpen(true)}
         />
       ) : (
         <>
@@ -2747,8 +2768,16 @@ export default function App() {
             registrationRecord={registrationRecord}
             profileSubPage={profileSubPage}
             onSelectSubPage={setProfileSubPage}
-            onOpenLogin={() => setIsLoginPageOpen(true)}
-            onOpenRegister={() => setIsRegisterPageOpen(true)}
+            onOpenLogin={() => {
+              setIsRegisterPageOpen(false);
+              setIsLoginPageOpen(true);
+              navigateToPath('/login');
+            }}
+            onOpenRegister={() => {
+              setIsLoginPageOpen(false);
+              setIsRegisterPageOpen(true);
+              navigateToPath('/register');
+            }}
             onConfirmSignOut={handleConfirmSignOut}
             onConfirmDeleteAccount={handleConfirmDeleteAccount}
             onOpenFullEarnings={() => {

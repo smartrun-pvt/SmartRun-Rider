@@ -1,8 +1,8 @@
 # CONTEXT_SNAPSHOT.md — Multi-AI Handoff Brain
-*Last Updated: Complete SmartRUN Flowchart Workflow (Onboarding + Live Delivery Lifecycle + Earnings/Notifications Sync)*
+*Last Updated: LoginPage Yellow/White Split Redesign + 60-Min Electrical Equipment Delivery Strategy*
 
 ## 1. Tech Stack
-- **Frontend:** React 19.0.1, TypeScript 7.0, Vite 8.3, Tailwind CSS 4.3, Motion 12.23, Lucide Icons
+- **Frontend:** React 19.0.1, TypeScript 7.0, Vite 8.3, Tailwind CSS 4.3, Motion 12.23, Lucide Icons, Google Fonts (`Baloo 2` + `Plus Jakarta Sans` + `JetBrains Mono`)
 - **Backend:** Node.js, Express 4.21, tsx, `@supabase/supabase-js`, `firebase-admin`, `zod`, `express-rate-limit`
 - **Deployment Target:** Google Cloud Run (Multi-stage `Dockerfile`, Port 8080/3000, Host `0.0.0.0`, Stateless)
 
@@ -11,20 +11,19 @@
 /
 ├── Dockerfile / .dockerignore  # Multi-stage Cloud Run container build
 ├── .env.example                # Cloud Run secret keys & client-safe placeholders
-├── index.html                  # HTML5 entry with mobile viewport-fit=cover
+├── index.html                  # HTML5 entry (Baloo 2 font + 60-min electrical delivery meta)
 ├── package.json                # Dependencies, dev/start/build/lint scripts
 ├── server.ts                   # Express API + Cloud Run probes + Vite dev middleware
 ├── src/
-│   ├── App.tsx                 # Locked Phase 1 UI Shell + Onboarding, Order, Earnings, Shifts, Profile wiring
+│   ├── App.tsx                 # Locked Phase 1 UI Shell + Order, Earnings, Shifts, Profile wiring
 │   ├── components/
-│   │   ├── OnboardingFlow.tsx  # Splash Screen -> Welcome / Onboarding ("Already Registered?")
-│   │   ├── LoginPage.tsx       # Responsive 2-step Phone OTP Rider Login screen
+│   │   ├── LoginPage.tsx       # Responsive Yellow/White split Phone OTP Login (Baloo neon header, underline input, progressive Send OTP, 3 acknowledgments)
 │   │   ├── PartnerRegistrationPage.tsx # 6-step Registration -> Admin Verification (Pending/Rejected/Approved)
-│   │   ├── OrderWorkflowView.tsx # Full Delivery Lifecycle (Offline -> Wait -> Alert -> Pickup -> Verify -> Drop -> OTP -> Proof -> Earnings)
+│   │   ├── OrderWorkflowView.tsx # Full 60-Min Electrical Delivery Lifecycle (Offline -> Wait -> Alert -> Hub Pickup -> Verify -> Drop -> OTP -> Proof -> Earnings)
 │   │   └── profile/            # ProfileTabView + 9 dedicated sub-pages (Earning, KYC, Notifications, Setting, Policies, Delete, Sign Out)
 │   ├── index.css / main.tsx    # Tailwind CSS v4 entrypoint & React root
 │   └── lib/
-│       ├── deliveryWorkflow.ts # Pure delivery state machine, OTP lockout, proof validation, earnings reconciliation
+│       ├── deliveryWorkflow.ts # 60-min electrical hub queue, pure delivery state machine, OTP lockout, proof validation, earnings reconciliation
 │       ├── deliveryWorkflow.test.ts # node:test unit suite (8/8 passing)
 │       ├── alertSound.ts       # Web Audio API chime + Vibration alert helper honoring Settings
 │       ├── apiClient.ts        # Browser typed API client (in-memory Bearer token + AbortController)
@@ -35,9 +34,9 @@
 
 ## 3. UI & Backend Status
 - **[LOCKED] Phase 1 UI (`src/App.tsx`):** Strictly preserved per `DO_NOT_TOUCH.md` (Top Header, Online/Offline switch, `New Order`/`Delivered` tabs, Earnings 3-tier drilldown, My Shifts 5-day strip + blurred SVG sections, Burgundy/White-Gold Profile hero, Bottom Dock).
-- **[COMPLETED] Complete SmartRUN Partner Flowchart (`OnboardingFlow.tsx`, `PartnerRegistrationPage.tsx`, `OrderWorkflowView.tsx`, `deliveryWorkflow.ts`):**
-  - Splash Screen -> Welcome/Onboarding (`Yes` -> Login OTP, `No` -> 6-step Partner Registration -> Admin Verification `Approved`/`Pending`/`Rejected`).
-  - Live Delivery Lifecycle: Online/Offline gate -> Waiting -> Sound+Vibration New Order Alert (Accept/Decline) -> Assigned -> Navigate to Store -> Arrived -> Item Verification Checklist -> Confirm Pickup -> Navigate to Customer -> Arrived -> Recipient & OTP Verification (max 5 lockout) -> Proof Photo Upload -> Mark Delivered -> Atomic Today's Earnings, Delivery History & Notifications sync.
+- **[COMPLETED] 60-Min Electrical Equipment Delivery + Redesigned Login (`LoginPage.tsx` at `/login`, `OrderWorkflowView.tsx`, `deliveryWorkflow.ts`):**
+  - App launches directly into the Rider Dashboard (`/` with Demo Rider fallback when signed out); `/login` (or `Profile -> Sign In`) opens the yellow/white split Login page, and `/register` (or `Not registered yet?`) opens the 6-step Partner Registration -> Admin Verification flow.
+  - 60-minute hyperlocal electrical equipment hub dispatch queue & rider guidelines.
 - **[COMPLETED] Phase 2 Backend (`server.ts` + `src/lib/*`):** Full Zod-validated `/api/*` endpoints, KYC gate, OTP brute-force cap, location throttle, rate limiting, and Cloud Run health probes.
 
 ## 4. Immediate Next Step

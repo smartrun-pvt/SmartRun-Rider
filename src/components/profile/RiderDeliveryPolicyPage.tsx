@@ -10,14 +10,17 @@ export function RiderDeliveryPolicyPage({ onOpenSupport }: RiderDeliveryPolicyPa
       <article className="bg-white rounded-2xl border border-slate-200/90 p-5 sm:p-6 space-y-5 text-sm text-slate-700 leading-relaxed">
         <div className="pb-3 border-b border-slate-100">
           <h2 className="text-base font-bold text-slate-900">Rider Policy / Delivery Policy</h2>
-          <p className="text-xs text-slate-500 mt-1">SmartRun Partner Operations Guidelines</p>
+          <p className="text-xs text-slate-500 mt-1">
+            SmartRun 60-Min Electrical Equipment Delivery Guidelines
+          </p>
         </div>
 
         <section className="space-y-1.5">
-          <h3 className="text-sm font-semibold text-slate-900">1. Order Pickup & Packaging Check</h3>
+          <h3 className="text-sm font-semibold text-slate-900">1. Hub Pickup & Equipment Check</h3>
           <p>
-            Confirm the order number and verify that packages are sealed properly before marking an
-            order as picked up. Always keep insulated delivery bags clean and upright during transit.
+            Confirm the order number and verify that electrical equipment cartons and OEM seals are
+            intact, dry, and damage-free before marking an order as picked up. Keep waterproof and
+            protective delivery bags upright and balanced to meet the 60-minute hub delivery SLA.
           </p>
         </section>
 

@@ -584,13 +584,13 @@ export function OrderWorkflowView({
 
           <div className="space-y-1.5">
             <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
-              Partner Online
+              Partner Online · 60-Min Dispatch
             </p>
             <h2 className="text-lg font-bold text-slate-900">
               Waiting for Delivery Request
             </h2>
             <p className="text-xs sm:text-sm text-slate-500 max-w-xs mx-auto leading-relaxed">
-              Stay in a high-demand zone. You will get an instant sound and vibration alert when a nearby order is ready.
+              Stay near a SmartRun electrical hub. You will receive an instant sound and vibration alert when a 60-minute equipment order is ready.
             </p>
           </div>
 
@@ -660,7 +660,7 @@ export function OrderWorkflowView({
                     Order #{activeJob.orderNumber}
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    {activeJob.distanceKm} km total · {activeJob.items.length} item types ·{' '}
+                    {activeJob.distanceKm} km total · 60-Min Express · {activeJob.items.length} equipment types ·{' '}
                     {activeJob.paymentMode === 'cash' ? 'Cash on Delivery' : 'Paid Online'}
                   </p>
                 </div>

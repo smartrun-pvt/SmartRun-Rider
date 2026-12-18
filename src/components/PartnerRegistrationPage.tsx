@@ -1159,7 +1159,7 @@ export function PartnerRegistrationPage({
       <footer className="w-full max-w-lg mx-auto px-6 pb-6 pt-3 border-t border-slate-100 flex items-center justify-center text-xs text-slate-500">
         <span className="inline-flex items-center gap-1.5">
           <Copyright className="w-3.5 h-3.5 shrink-0" />
-          <span>SmartRun Material pvt. ltd</span>
+          <span>2026 SmartRun Material Pvt. Ltd.</span>
         </span>
       </footer>
       <div ref={recaptchaContainerRef} className="sr-only" />

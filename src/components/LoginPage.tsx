@@ -3,7 +3,6 @@ import { motion, AnimatePresence } from 'motion/react';
 import {
   ChevronLeft,
   Phone,
-  ShieldCheck,
   Headphones,
   ArrowRight,
   Loader2,
@@ -11,9 +10,9 @@ import {
   CheckCircle2,
   RotateCcw,
   Bike,
-  Clock,
-  Wallet,
   Copyright,
+  Check,
+  X,
 } from 'lucide-react';
 import {
   RecaptchaVerifier,
@@ -29,6 +28,9 @@ import {
   formatIndianPhoneE164,
   syncRiderProfileToFirestore,
 } from '../lib/firebase';
+import { RiderDeliveryPolicyPage } from './profile/RiderDeliveryPolicyPage';
+import { TermsOfServicePage } from './profile/TermsOfServicePage';
+import { PrivacyPolicyPage } from './profile/PrivacyPolicyPage';
 
 export interface SignedInRider {
   id: string;
@@ -48,6 +50,35 @@ interface LoginPageProps {
   initialPhone?: string;
 }
 
+type PolicyModalType = 'rider' | 'terms' | 'privacy' | null;
+
+const SEND_OTP_LETTERS = ['S', 'e', 'n', 'd', ' ', 'O', 'T', 'P'] as const;
+// Digit count thresholds that progressively switch each visible character of "Send OTP" from grey to black
+const SEND_OTP_THRESHOLDS: Record<number, number> = {
+  0: 1, // S
+  1: 2, // e
+  2: 3, // n
+  3: 4, // d
+  5: 6, // O
+  6: 7, // T
+  7: 9, // P
+};
+
+/**
+ * Normalizes manual entry, paste, and browser autofill values:
+ * - Strips all non-digits
+ * - Removes leading "91" country prefix when autofilled (>10 digits)
+ * - Strips any leading "0" characters (e.g. "09876543210" -> "9876543210")
+ */
+function sanitizeIndianPhoneInput(raw: string): string {
+  let digits = raw.replace(/\D/g, '');
+  if (digits.length > 10 && digits.startsWith('91')) {
+    digits = digits.slice(2);
+  }
+  digits = digits.replace(/^0+/, '');
+  return digits.slice(0, 10);
+}
+
 function maskPhoneDisplay(tenDigits: string): string {
   if (tenDigits.length !== 10) return `+91 ${tenDigits}`;
   return `+91 ${tenDigits.slice(0, 2)}••••${tenDigits.slice(6)}`;
@@ -62,7 +93,7 @@ export function LoginPage({
 }: LoginPageProps) {
   const [step, setStep] = useState<'phone' | 'otp'>('phone');
   const [phoneDigits, setPhoneDigits] = useState<string>(
-    initialPhone.replace(/\D/g, '').slice(-10)
+    sanitizeIndianPhoneInput(initialPhone)
   );
   const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [resendSeconds, setResendSeconds] = useState<number>(0);
@@ -70,11 +101,20 @@ export function LoginPage({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
+  // Policy acknowledgments & sequential pink border highlight animation
+  const [agreedRiderPolicy, setAgreedRiderPolicy] = useState<boolean>(false);
+  const [agreedTermsPrivacy, setAgreedTermsPrivacy] = useState<boolean>(false);
+  const [activePolicyModal, setActivePolicyModal] = useState<PolicyModalType>(null);
+  const [keyboardLiftPx, setKeyboardLiftPx] = useState<number>(0);
+  const [policyAnimStep, setPolicyAnimStep] = useState<1 | 2 | 3 | null>(null);
+  const [policyBorderGlow, setPolicyBorderGlow] = useState<boolean>(false);
+
   const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
   const recaptchaContainerRef = useRef<HTMLDivElement | null>(null);
   const recaptchaVerifierRef = useRef<RecaptchaVerifier | null>(null);
   const confirmationResultRef = useRef<ConfirmationResult | null>(null);
+  const policyAnimTimersRef = useRef<number[]>([]);
 
   const resetRecaptcha = () => {
     try {
@@ -100,7 +140,6 @@ export function LoginPage({
     return verifier;
   };
 
-  // Resend countdown timer
   useEffect(() => {
     if (resendSeconds <= 0) return;
     const timer = window.setInterval(() => {
@@ -109,20 +148,111 @@ export function LoginPage({
     return () => window.clearInterval(timer);
   }, [resendSeconds]);
 
-  // Cancel any in-flight request & cleanup reCAPTCHA on unmount
+  const clearPolicyAnimation = () => {
+    policyAnimTimersRef.current.forEach((id) => window.clearTimeout(id));
+    policyAnimTimersRef.current = [];
+    setPolicyAnimStep(null);
+    setPolicyBorderGlow(false);
+  };
+
+  const triggerPolicyAttentionAnimation = () => {
+    clearPolicyAnimation();
+    // 1 round of sequential 1 -> 2 -> 3 pink border blink, then steady pink border glow
+    const timeline: Array<{ delay: number; step: 1 | 2 | 3 | null; glow?: boolean }> = [
+      { delay: 0, step: 1 },
+      { delay: 250, step: null },
+      { delay: 310, step: 2 },
+      { delay: 560, step: null },
+      { delay: 620, step: 3 },
+      { delay: 870, step: null, glow: true },
+    ];
+    policyAnimTimersRef.current = timeline.map((entry) =>
+      window.setTimeout(() => {
+        setPolicyAnimStep(entry.step);
+        if (entry.glow) {
+          setPolicyBorderGlow(true);
+        }
+      }, entry.delay)
+    );
+  };
+
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
       resetRecaptcha();
+      policyAnimTimersRef.current.forEach((id) => window.clearTimeout(id));
     };
   }, []);
 
+  // Keep fixed yellow brand header undisturbed while lifting curved white panel on mobile soft keyboard open
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.visualViewport) return;
+    const viewport = window.visualViewport;
+    const handleViewportResize = () => {
+      if (window.innerWidth >= 1024) {
+        setKeyboardLiftPx(0);
+        return;
+      }
+      const hiddenBottom = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop);
+      if (hiddenBottom > 120) {
+        const maxLift = Math.round(window.innerHeight * 0.28);
+        setKeyboardLiftPx(Math.min(hiddenBottom, maxLift));
+      } else {
+        setKeyboardLiftPx(0);
+      }
+    };
+    viewport.addEventListener('resize', handleViewportResize);
+    viewport.addEventListener('scroll', handleViewportResize);
+    return () => {
+      viewport.removeEventListener('resize', handleViewportResize);
+      viewport.removeEventListener('scroll', handleViewportResize);
+    };
+  }, []);
+
+  const handleMobileInputFocus = (e: React.FocusEvent<HTMLInputElement>) => {
+    if (typeof window === 'undefined' || window.innerWidth >= 1024) return;
+    const target = e.currentTarget;
+    window.setTimeout(() => {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 120);
+  };
+
   const isPhoneValid = /^[6-9]\d{9}$/.test(phoneDigits);
+  const allAgreed = agreedRiderPolicy && agreedTermsPrivacy;
   const otpCode = otpDigits.join('');
   const isOtpComplete = /^\d{6}$/.test(otpCode);
 
+  useEffect(() => {
+    if (allAgreed) {
+      clearPolicyAnimation();
+    }
+  }, [allAgreed]);
+
+  const handleToggleAgreeAll = () => {
+    const nextValue = !allAgreed;
+    setAgreedRiderPolicy(nextValue);
+    setAgreedTermsPrivacy(nextValue);
+    if (errorMsg) setErrorMsg(null);
+  };
+
+  const getTickCheckboxClasses = (isChecked: boolean, tickNumber: 1 | 2 | 3) => {
+    const isBlinking = policyAnimStep === tickNumber;
+    if (isChecked) {
+      return isBlinking
+        ? 'bg-slate-950 border-pink-500 text-[#FACC15] ring-2 ring-pink-400/80 shadow-[0_0_12px_rgba(236,72,153,0.85)] scale-110'
+        : 'bg-slate-950 border-slate-950 text-[#FACC15]';
+    }
+    if (isBlinking) {
+      return 'bg-white border-pink-500 text-transparent ring-2 ring-pink-400/80 shadow-[0_0_12px_rgba(236,72,153,0.9)] scale-110';
+    }
+    if (policyBorderGlow) {
+      return 'bg-white border-pink-500 text-transparent shadow-[0_0_8px_rgba(236,72,153,0.65)]';
+    }
+    return 'bg-white border-slate-400 text-transparent';
+  };
+
   const handlePhoneChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const cleaned = e.target.value.replace(/\D/g, '').slice(0, 10);
+    const cleaned = sanitizeIndianPhoneInput(e.target.value);
     setPhoneDigits(cleaned);
     if (errorMsg) setErrorMsg(null);
   };
@@ -154,6 +284,12 @@ export function LoginPage({
       return;
     }
 
+    if (!allAgreed) {
+      setErrorMsg('Agree to our policy.');
+      triggerPolicyAttentionAnimation();
+      return;
+    }
+
     setErrorMsg(null);
     setInfoMsg(null);
     setIsSubmitting(true);
@@ -181,7 +317,6 @@ export function LoginPage({
       return;
     }
 
-    // Handle paste or multi-digit autofill across remaining boxes
     if (digitsOnly.length > 1) {
       const sliced = digitsOnly.slice(0, 6).split('');
       setOtpDigits((prev) => {
@@ -267,10 +402,8 @@ export function LoginPage({
       const firebaseUser = credential.user;
       const idToken = await firebaseUser.getIdToken();
 
-      // Persist/sync rider profile in Firestore under security rules
       const firestoreProfile = await syncRiderProfileToFirestore(firebaseUser);
 
-      // Exchange Firebase Phone Auth ID token for Supabase Rider session when backend is configured
       try {
         const result = await riderApi.loginWithFirebaseToken(idToken);
         onLoginSuccess({
@@ -283,7 +416,6 @@ export function LoginPage({
         return;
       } catch (apiErr) {
         if (apiErr instanceof ApiError) {
-          // If Supabase backend secrets are not configured yet (503), sign in with verified Firebase Phone session
           if (apiErr.status === 503) {
             onLoginSuccess({
               id: firebaseUser.uid,
@@ -293,12 +425,10 @@ export function LoginPage({
             });
             return;
           }
-          // Reject unregistered/blocked riders cleanly and clear Firebase session
           await signOut(auth).catch(() => {});
           setErrorMsg(apiErr.message);
           return;
         }
-        // Network / offline fallback when backend is unreachable
         onLoginSuccess({
           id: firebaseUser.uid,
           name: firestoreProfile.name,
@@ -315,111 +445,106 @@ export function LoginPage({
   };
 
   return (
-    <div className="min-h-screen bg-white text-slate-900 flex flex-col lg:grid lg:grid-cols-12 font-sans">
-      {/* Desktop Left Brand & Value Panel (Hidden on compact mobile, full presence on desktop) */}
-      <aside className="hidden lg:flex lg:col-span-5 bg-slate-950 text-white p-12 flex-col justify-between relative overflow-hidden">
-        {/* Subtle geometric ambient glow */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -top-24 -right-24 w-96 h-96 rounded-full bg-emerald-500/15 blur-3xl"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -bottom-32 -left-20 w-80 h-80 rounded-full bg-emerald-400/10 blur-3xl"
-        />
+    <div className="relative min-h-[100dvh] w-full bg-[#FACC15] lg:bg-white text-slate-900 flex flex-col lg:grid lg:grid-cols-12 font-sans overflow-x-hidden">
+      {/* Large Screen Cross-Diagonal Yellow & White Background Split */}
+      <div
+        aria-hidden="true"
+        className="hidden lg:block pointer-events-none fixed inset-0 bg-[#FACC15] z-0"
+        style={{ clipPath: 'polygon(0 0, 56% 0, 38% 100%, 0 100%)' }}
+      />
 
-        {/* Brand lockup */}
-        <div className="relative z-10 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-500 text-slate-950 flex items-center justify-center shadow-sm">
-            <Bike className="w-5 h-5 stroke-[2.4]" />
-          </div>
-          <span className="text-lg font-bold tracking-tight text-white">
-            SmartRun Partner
-          </span>
-        </div>
-
-        {/* Center editorial copy */}
-        <div className="relative z-10 space-y-8 my-auto max-w-md">
-          <div className="space-y-3">
-            <h2 className="text-4xl font-bold tracking-tight leading-[1.12] text-white text-balance">
-              Deliver on your schedule. Track every rupee.
-            </h2>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              Sign in with your registered mobile number to go online, book daily shift slots, and view instant earnings breakdowns.
-            </p>
-          </div>
-
-          <div className="divide-y divide-slate-800 border-t border-b border-slate-800">
-            <div className="py-4 flex items-start gap-3.5">
-              <Clock className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm font-semibold text-white">Flexible 5-Day Shift Booking</p>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Reserve morning, afternoon, or evening slots up to 5 days ahead.
-                </p>
-              </div>
-            </div>
-            <div className="py-4 flex items-start gap-3.5">
-              <Wallet className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm font-semibold text-white">Transparent Daily & Weekly Payouts</p>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Itemized order pay, customer tips, and direct bank settlements.
-                </p>
-              </div>
-            </div>
-            <div className="py-4 flex items-start gap-3.5">
-              <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm font-semibold text-white">OTP-Secured Rider Account</p>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Fast one-time phone verification linked directly to your partner profile.
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <p className="relative z-10 text-xs text-slate-500">
-          SmartRun Delivery Network · Partner Portal
-        </p>
-      </aside>
-
-      {/* Right / Mobile Full-Screen Interactive Login Canvas */}
-      <div className="flex-1 lg:col-span-7 flex flex-col justify-between min-h-screen bg-white">
-        {/* Top Bar with Tailless Back Button & Support Trigger */}
-        <header className="w-full max-w-md mx-auto px-5 pt-4 pb-2 flex items-center justify-between">
+      {/* TOP YELLOW HALF (Fixed on Mobile) / LEFT DIAGONAL YELLOW PANEL (Large Screens) */}
+      <section className="fixed top-0 inset-x-0 h-[42svh] z-10 bg-[#FACC15] flex flex-col justify-between px-5 pt-4 pb-10 lg:static lg:h-auto lg:min-h-screen lg:col-span-5 lg:bg-transparent lg:p-10">
+        {/* Top controls bar on mobile; Desktop Back button on left */}
+        <div className="flex items-center justify-between">
           <button
             type="button"
-            onClick={step === 'otp' ? () => { setStep('phone'); setErrorMsg(null); setInfoMsg(null); } : onBack}
+            onClick={
+              step === 'otp'
+                ? () => {
+                    setStep('phone');
+                    setErrorMsg(null);
+                    setInfoMsg(null);
+                  }
+                : onBack
+            }
             aria-label="Back"
-            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center text-slate-900 hover:text-black transition cursor-pointer"
+            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center text-slate-950 hover:text-black transition cursor-pointer"
           >
-            <ChevronLeft className="w-6 h-6 stroke-[2.2]" />
+            <ChevronLeft className="w-6 h-6 stroke-[2.4]" />
           </button>
 
           <button
             type="button"
             onClick={onOpenSupport}
-            className="min-h-[44px] px-2 flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 transition cursor-pointer"
+            className="lg:hidden min-h-[44px] px-2.5 flex items-center gap-1.5 text-xs font-bold text-slate-950 hover:text-black transition cursor-pointer"
           >
             <Headphones className="w-4 h-4" />
             <span>Help</span>
           </button>
-        </header>
+        </div>
 
-        {/* Main Form Body */}
-        <main className="flex-1 w-full max-w-md mx-auto px-6 pt-4 pb-8 flex flex-col justify-center">
-          {/* Mobile Brand Mark */}
-          <div className="flex items-center gap-2.5 mb-7 lg:hidden">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-xs">
-              <Bike className="w-5 h-5 stroke-[2.2]" />
+        {/* Yellow Section Brand Lockup: Starting Logo + "SmartRun Rider" in Baloo font with neon text glow behind */}
+        <div className="my-auto flex flex-col items-center lg:items-start text-center lg:text-left py-4 lg:pr-12">
+          <div className="flex items-center gap-3.5 sm:gap-4">
+            {/* Rider Logo at start next to name */}
+            <div className="relative w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-slate-950 text-[#FACC15] flex items-center justify-center shrink-0 shadow-[0_0_24px_rgba(255,255,255,0.85)] ring-2 ring-white/80">
+              <Bike className="w-6 h-6 sm:w-7 sm:h-7 stroke-[2.3]" />
             </div>
-            <span className="text-base font-bold tracking-tight text-slate-900">
-              SmartRun Partner
-            </span>
-          </div>
 
+            {/* Baloo Font with Glowing Neon Text Layer in Background */}
+            <div className="relative inline-block leading-none">
+              <span
+                aria-hidden="true"
+                className="absolute inset-0 select-none pointer-events-none text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-white blur-[6px] opacity-95"
+                style={{
+                  fontFamily: "'Baloo 2', 'Plus Jakarta Sans', sans-serif",
+                  textShadow:
+                    '0 0 10px #FFFFFF, 0 0 22px #22D3EE, 0 0 38px #FFFFFF, 0 0 54px #38BDF8',
+                }}
+              >
+                SmartRun Rider
+              </span>
+              <span
+                className="relative z-10 block text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-slate-950"
+                style={{
+                  fontFamily: "'Baloo 2', 'Plus Jakarta Sans', sans-serif",
+                  textShadow:
+                    '0 0 12px rgba(255,255,255,0.95), 0 0 24px rgba(34,211,238,0.65)',
+                }}
+              >
+                SmartRun Rider
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="hidden lg:block h-6" />
+      </section>
+
+      {/* BOTTOM WHITE HALF (Mobile with curved top ends, moves up over fixed yellow when keyboard opens) / RIGHT DIAGONAL WHITE PANEL (Large Screens) */}
+      <div
+        style={
+          keyboardLiftPx > 0
+            ? { transform: `translateY(-${keyboardLiftPx}px)` }
+            : undefined
+        }
+        className="relative z-20 mt-[calc(42svh-28px)] min-h-[calc(58dvh+28px)] flex-1 flex flex-col justify-between bg-white rounded-t-[32px] pt-3 shadow-[0_-6px_24px_rgba(0,0,0,0.08)] transition-transform duration-200 ease-out lg:mt-0 lg:min-h-0 lg:pt-0 lg:col-span-7 lg:rounded-none lg:shadow-none lg:bg-transparent lg:transform-none"
+      >
+        {/* Desktop top-right Help trigger */}
+        <div className="hidden lg:flex w-full justify-end px-8 pt-5">
+          <button
+            type="button"
+            onClick={onOpenSupport}
+            className="min-h-[44px] px-3 flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-slate-950 transition cursor-pointer"
+          >
+            <Headphones className="w-4 h-4" />
+            <span>Help</span>
+          </button>
+        </div>
+
+        {/* Form Content */}
+        <main className="flex-1 w-full max-w-md mx-auto px-6 pt-5 pb-4 lg:py-8 flex flex-col justify-start lg:justify-center">
           <AnimatePresence mode="wait">
             {step === 'phone' ? (
               <motion.form
@@ -432,14 +557,8 @@ export function LoginPage({
                 noValidate
                 className="space-y-6"
               >
-                <div>
-                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-950">
-                    Sign In
-                  </h1>
-                </div>
-
-                {/* Mobile Number Field */}
-                <div className="space-y-2">
+                {/* Mobile Number Field — Horizontal Underline Only */}
+                <div className="space-y-1.5">
                   <label
                     htmlFor="rider-phone-input"
                     className="block text-xs font-semibold text-slate-700"
@@ -447,14 +566,14 @@ export function LoginPage({
                     Mobile Number
                   </label>
                   <div
-                    className={`flex items-center h-13 rounded-xl border bg-white transition-colors focus-within:ring-2 focus-within:ring-emerald-500/20 ${
-                      errorMsg
-                        ? 'border-red-400 focus-within:border-red-500'
-                        : 'border-slate-300 focus-within:border-emerald-600'
+                    className={`flex items-center h-12 border-0 border-b-2 rounded-none bg-transparent transition-colors ${
+                      errorMsg && !isPhoneValid
+                        ? 'border-red-500 focus-within:border-red-600'
+                        : 'border-slate-300 focus-within:border-slate-950'
                     }`}
                   >
-                    <div className="flex items-center gap-1.5 pl-3.5 pr-3 h-full border-r border-slate-200 text-sm font-semibold text-slate-700 select-none shrink-0">
-                      <Phone className="w-3.5 h-3.5 text-slate-400" />
+                    <div className="flex items-center gap-1.5 pr-3 mr-3 border-r border-slate-300 text-sm font-bold text-slate-900 select-none shrink-0">
+                      <Phone className="w-4 h-4 text-slate-700" />
                       <span className="font-mono tabular-nums">+91</span>
                     </div>
                     <input
@@ -462,12 +581,12 @@ export function LoginPage({
                       type="tel"
                       inputMode="numeric"
                       autoComplete="tel-national"
-                      placeholder="98765 43210"
+                      placeholder="Enter 10-digit mobile number"
                       value={phoneDigits}
                       onChange={handlePhoneChange}
-                      maxLength={10}
-                      autoFocus
-                      className="flex-1 h-full px-3.5 text-base font-mono tabular-nums font-medium text-slate-950 placeholder:text-slate-400 bg-transparent focus:outline-none tracking-wider"
+                      onFocus={handleMobileInputFocus}
+                      maxLength={15}
+                      className="flex-1 h-full text-base font-mono tabular-nums font-semibold text-slate-950 placeholder:text-slate-400 placeholder:font-sans placeholder:text-sm bg-transparent focus:outline-none tracking-wider"
                     />
                   </div>
                 </div>
@@ -476,44 +595,165 @@ export function LoginPage({
                 {errorMsg && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2.5 p-3 rounded-xl bg-red-50 border border-red-200/80 text-xs text-red-700 font-medium"
+                    className="flex items-start gap-2.5 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium"
                   >
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
                     <span>{errorMsg}</span>
                   </div>
                 )}
 
-                {/* Primary CTA */}
+                {/* Progressive Send OTP CTA:
+                    Starts grey; letters of "Send OTP" turn black one by one as user types digits;
+                    entire button transitions to active color when 10 valid digits are entered. */}
                 <button
                   type="submit"
                   disabled={!isPhoneValid || isSubmitting}
-                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-semibold text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer disabled:cursor-not-allowed shadow-xs"
+                  className={`w-full min-h-[48px] px-5 py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all duration-200 active:scale-[0.99] cursor-pointer disabled:cursor-not-allowed ${
+                    isPhoneValid
+                      ? 'bg-[#FACC15] hover:bg-[#EAB308] text-slate-950 shadow-sm border border-[#EAB308]'
+                      : 'bg-slate-200 border border-slate-200'
+                  }`}
                 >
                   {isSubmitting ? (
                     <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Sending OTP...</span>
+                      <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
+                      <span className="text-slate-950">Sending OTP...</span>
                     </>
                   ) : (
                     <>
-                      <span>Send OTP</span>
-                      <ArrowRight className="w-4 h-4" />
+                      <span className="inline-flex items-center tracking-wide">
+                        {SEND_OTP_LETTERS.map((char, idx) => {
+                          if (char === ' ') {
+                            return (
+                              <span key={idx} className="w-1.5 inline-block">
+                                &nbsp;
+                              </span>
+                            );
+                          }
+                          const threshold = SEND_OTP_THRESHOLDS[idx] ?? 10;
+                          const isBlack = isPhoneValid || phoneDigits.length >= threshold;
+                          return (
+                            <span
+                              key={idx}
+                              className={`transition-colors duration-150 ${
+                                isBlack ? 'text-slate-950' : 'text-slate-400'
+                              }`}
+                            >
+                              {char}
+                            </span>
+                          );
+                        })}
+                      </span>
+                      <ArrowRight
+                        className={`w-4 h-4 transition-colors duration-150 ${
+                          isPhoneValid || phoneDigits.length >= 9
+                            ? 'text-slate-950'
+                            : 'text-slate-400'
+                        }`}
+                      />
                     </>
                   )}
                 </button>
 
-                {onOpenRegister && (
-                  <div className="pt-1 text-center text-xs text-slate-500">
-                    <span>Not registered yet? </span>
+                {/* Three Acknowledgment Lines */}
+                <div className="space-y-2.5 pt-1 text-xs text-slate-700">
+                  {/* Line 1: Agree All */}
+                  <div className="flex items-center gap-2.5 select-none min-h-[28px]">
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-label="Agree All"
+                      aria-checked={allAgreed}
+                      onClick={handleToggleAgreeAll}
+                      className={`w-4 h-4 rounded flex items-center justify-center border transition-all duration-150 shrink-0 cursor-pointer ${getTickCheckboxClasses(allAgreed, 1)}`}
+                    >
+                      <Check className="w-3 h-3 stroke-[3]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleAgreeAll}
+                      className="font-semibold text-slate-900 text-left cursor-pointer"
+                    >
+                      Agree All
+                    </button>
+                  </div>
+
+                  {/* Line 2: Agree to Rider Policy */}
+                  <div className="flex items-center gap-2.5 min-h-[28px]">
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-label="Agree to Rider Policy"
+                      aria-checked={agreedRiderPolicy}
+                      onClick={() => {
+                        setAgreedRiderPolicy((prev) => !prev);
+                        if (errorMsg) setErrorMsg(null);
+                      }}
+                      className={`w-4 h-4 rounded flex items-center justify-center border transition-all duration-150 shrink-0 cursor-pointer ${getTickCheckboxClasses(agreedRiderPolicy, 2)}`}
+                    >
+                      <Check className="w-3 h-3 stroke-[3]" />
+                    </button>
+                    <span className="text-slate-700 leading-snug">
+                      Agree to{' '}
+                      <button
+                        type="button"
+                        onClick={() => setActivePolicyModal('rider')}
+                        className="font-semibold text-slate-950 underline underline-offset-2 hover:text-slate-700 cursor-pointer"
+                      >
+                        Rider Policy
+                      </button>
+                    </span>
+                  </div>
+
+                  {/* Line 3: Agree to our Terms of Service and Privacy Policy */}
+                  <div className="flex items-start gap-2.5 min-h-[28px]">
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-label="Agree to our Terms of Service and Privacy Policy"
+                      aria-checked={agreedTermsPrivacy}
+                      onClick={() => {
+                        setAgreedTermsPrivacy((prev) => !prev);
+                        if (errorMsg) setErrorMsg(null);
+                      }}
+                      className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition-all duration-150 shrink-0 cursor-pointer ${getTickCheckboxClasses(agreedTermsPrivacy, 3)}`}
+                    >
+                      <Check className="w-3 h-3 stroke-[3]" />
+                    </button>
+                    <span className="text-slate-700 leading-snug">
+                      Agree to our{' '}
+                      <button
+                        type="button"
+                        onClick={() => setActivePolicyModal('terms')}
+                        className="font-semibold text-slate-950 underline underline-offset-2 hover:text-slate-700 cursor-pointer"
+                      >
+                        Terms of Service
+                      </button>{' '}
+                      and{' '}
+                      <button
+                        type="button"
+                        onClick={() => setActivePolicyModal('privacy')}
+                        className="font-semibold text-slate-950 underline underline-offset-2 hover:text-slate-700 cursor-pointer"
+                      >
+                        Privacy Policy
+                      </button>
+                    </span>
+                  </div>
+                </div>
+
+                {/* Registration Line after Acknowledgments */}
+                <div className="pt-2 border-t border-slate-100 text-center text-xs text-slate-600">
+                  <span>Not registered yet? </span>
+                  {onOpenRegister && (
                     <button
                       type="button"
                       onClick={onOpenRegister}
-                      className="font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 cursor-pointer"
+                      className="font-bold text-slate-950 underline underline-offset-2 hover:text-slate-700 cursor-pointer"
                     >
                       Register as Partner
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </motion.form>
             ) : (
               <motion.form
@@ -527,12 +767,12 @@ export function LoginPage({
                 className="space-y-6"
               >
                 <div className="space-y-2">
-                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 text-balance">
-                    Verify your number
+                  <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 text-balance">
+                    Verify Your Number
                   </h1>
-                  <div className="flex items-center flex-wrap gap-x-2 gap-y-1 text-sm text-slate-500">
+                  <div className="flex items-center flex-wrap gap-x-2 gap-y-1 text-sm text-slate-600">
                     <span>Enter the 6-digit code sent to</span>
-                    <span className="font-mono tabular-nums font-semibold text-slate-900">
+                    <span className="font-mono tabular-nums font-bold text-slate-950">
                       {maskPhoneDisplay(phoneDigits)}
                     </span>
                     <button
@@ -542,7 +782,7 @@ export function LoginPage({
                         setErrorMsg(null);
                         setInfoMsg(null);
                       }}
-                      className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 cursor-pointer"
+                      className="text-xs font-bold text-slate-950 underline underline-offset-2 hover:text-slate-700 cursor-pointer"
                     >
                       Change
                     </button>
@@ -566,12 +806,13 @@ export function LoginPage({
                         value={digit}
                         onChange={(e) => handleOtpDigitChange(idx, e.target.value)}
                         onKeyDown={(e) => handleOtpKeyDown(idx, e)}
-                        className={`w-full h-13 sm:h-14 text-center text-lg font-mono tabular-nums font-bold rounded-xl border bg-white text-slate-950 transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-500/20 ${
+                        onFocus={handleMobileInputFocus}
+                        className={`w-full h-13 sm:h-14 text-center text-lg font-mono tabular-nums font-bold rounded-xl border bg-white text-slate-950 transition-colors focus:outline-none focus:ring-2 focus:ring-yellow-400/50 ${
                           errorMsg
                             ? 'border-red-400 focus:border-red-500'
                             : digit
-                              ? 'border-emerald-600 bg-emerald-50/30'
-                              : 'border-slate-300 focus:border-emerald-600'
+                              ? 'border-slate-950 bg-yellow-50/50'
+                              : 'border-slate-300 focus:border-slate-950'
                         }`}
                       />
                     ))}
@@ -588,7 +829,7 @@ export function LoginPage({
                       <button
                         type="button"
                         onClick={handleResendOtp}
-                        className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer"
+                        className="inline-flex items-center gap-1 font-bold text-slate-950 underline underline-offset-2 hover:text-slate-700 cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                         <span>Resend OTP</span>
@@ -599,7 +840,7 @@ export function LoginPage({
 
                 {/* Info / Error Banners */}
                 {infoMsg && !errorMsg && (
-                  <div className="flex items-center gap-2 p-3 rounded-xl bg-emerald-50/80 border border-emerald-200/70 text-xs text-emerald-800 font-medium">
+                  <div className="flex items-center gap-2 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
                     <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
                     <span>{infoMsg}</span>
                   </div>
@@ -608,7 +849,7 @@ export function LoginPage({
                 {errorMsg && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2.5 p-3 rounded-xl bg-red-50 border border-red-200/80 text-xs text-red-700 font-medium"
+                    className="flex items-start gap-2.5 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium"
                   >
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
                     <span>{errorMsg}</span>
@@ -619,7 +860,7 @@ export function LoginPage({
                 <button
                   type="submit"
                   disabled={!isOtpComplete || isSubmitting}
-                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-semibold text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer disabled:cursor-not-allowed shadow-xs"
+                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#FACC15] hover:bg-[#EAB308] disabled:bg-slate-200 disabled:text-slate-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer disabled:cursor-not-allowed shadow-xs"
                 >
                   {isSubmitting ? (
                     <>
@@ -627,7 +868,7 @@ export function LoginPage({
                       <span>Verifying...</span>
                     </>
                   ) : (
-                    <span>Verify & Sign In</span>
+                    <span>Verify &amp; Sign In</span>
                   )}
                 </button>
               </motion.form>
@@ -636,13 +877,66 @@ export function LoginPage({
         </main>
 
         {/* Centered Company Copyright Footer */}
-        <footer className="w-full max-w-md mx-auto px-6 pb-6 pt-3 border-t border-slate-100 flex items-center justify-center text-xs text-slate-500">
-          <span className="inline-flex items-center gap-1.5">
+        <footer className="w-full max-w-md mx-auto px-6 pb-6 pt-3 flex items-center justify-center text-xs text-slate-600">
+          <span className="inline-flex items-center gap-1.5 font-medium">
             <Copyright className="w-3.5 h-3.5 shrink-0" />
-            <span>SmartRun Material pvt. ltd</span>
+            <span>2026 SmartRun Material Pvt. Ltd.</span>
           </span>
         </footer>
       </div>
+
+      {/* Inline Policy Viewer Modal (preserves form state when inspecting policies) */}
+      <AnimatePresence>
+        {activePolicyModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={() => setActivePolicyModal(null)}
+          >
+            <motion.div
+              initial={{ y: 24, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 24, opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-xl max-h-[82vh] bg-slate-50 rounded-t-3xl sm:rounded-2xl shadow-xl flex flex-col overflow-hidden"
+            >
+              <div className="bg-white border-b border-slate-200 px-5 py-3.5 flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-950">
+                  {activePolicyModal === 'rider'
+                    ? 'Rider Policy / Delivery Policy'
+                    : activePolicyModal === 'terms'
+                      ? 'Terms of Service'
+                      : 'Privacy Policy'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setActivePolicyModal(null)}
+                  aria-label="Close policy modal"
+                  className="p-2 rounded-full text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="overflow-y-auto p-4 sm:p-5">
+                {activePolicyModal === 'rider' && (
+                  <RiderDeliveryPolicyPage
+                    onOpenSupport={() => {
+                      setActivePolicyModal(null);
+                      onOpenSupport();
+                    }}
+                  />
+                )}
+                {activePolicyModal === 'terms' && <TermsOfServicePage />}
+                {activePolicyModal === 'privacy' && <PrivacyPolicyPage />}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <div ref={recaptchaContainerRef} className="sr-only" />
     </div>
   );

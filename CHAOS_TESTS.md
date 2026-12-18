@@ -134,18 +134,17 @@ curl -sS -X PUT http://localhost:3000/api/shifts/book \
   - Clean UI presentation with high contrast readability.
   - Toggling dates in the 5-day rolling strip preserves date-specific booked slot states.
 
-### Test 7: Login Page Input Fuzzing & Profile Sign In / Sign Out Safety
+### Test 7: Login Page Input Fuzzing, Autofill Leading-0 Strip & Progressive Send OTP Safety
 - **Action:**
-  1. Navigate to `Profile` tab and tap `Sign Out` -> tap `Sign Out` in confirmation modal.
-  2. Verify session status changes to `Signed out`, `Sign Out` button becomes disabled, and partner `Online/Offline` switch on `Order` tab resets to `Offline`.
-  3. Tap `Sign In` in `Profile` tab -> verify full-screen `LoginPage` opens without bottom nav overlap.
-  4. Attempt pasting non-numeric characters (`abc!@#<script>`) and short numbers (`12345`) into the mobile number field.
-  5. Enter a valid 10-digit number (`9876543210`), tap `Send OTP`, paste a 6-digit code (`482910`) into box 1, verify auto-fill across all 6 boxes, and tap `Verify & Sign In`.
-  6. Tap `Help` / `Contact support` from `LoginPage` and confirm the 24/7 Partner Customer Care modal opens cleanly.
+  1. Open `Sign In` (`LoginPage`) on mobile (`390×844` — verify top yellow / bottom white split) and desktop (`1280×800` — verify cross-diagonal yellow/white split, `SmartRun Rider` Baloo neon lockup with starting logo, and centered `© 2026 SmartRun Material Pvt. Ltd.` footer).
+  2. Paste `09876543210` or `+91 09876543210` into the horizontal underline `Mobile Number` input: verify leading `0` / `91` are stripped cleanly to `9876543210`.
+  3. Type digits `1` through `9` one at a time: verify `"Send OTP"` remains grey background while letters turn black progressively one-by-one, then on digit `10` (`9876543210`) the entire button fills yellow.
+  4. Attempt clicking `Send OTP` before checking acknowledgments -> verify inline alert prompts user to accept policies. Toggle `Agree All` -> verify both `Agree to Rider Policy` and `Agree to our Terms of Service and Privacy Policy` become checked, and tapping `Rider Policy` / `Terms of Service` / `Privacy Policy` opens inline modal without clearing the entered phone number.
+  5. Tap `Sign Out` -> tap `Sign Out` in confirmation modal from `Profile` tab and verify session clears and partner resets `Offline`.
 - **Pass Criteria:**
-  - Non-numeric characters are stripped; invalid numbers block submission with an inline alert.
+  - Non-numeric characters and leading `0`s from autofill are stripped cleanly; invalid numbers or unchecked policies block submission with an inline alert.
   - Double-clicking `Send OTP` or `Verify & Sign In` never triggers duplicate submissions (`isSubmitting` lock).
-  - Signing out immediately clears in-memory auth tokens (`riderApi.logout()`) with zero tokens persisted in `localStorage`/`sessionStorage`.
+  - Signing out immediately clears in-memory auth tokens (`riderApi.logout()`) and Firebase session with zero tokens persisted in `localStorage`/`sessionStorage`.
 
 ### Test 8: Redesigned Profile Demo Fallback & Modular Sub-Page Navigation
 - **Action:**
@@ -166,10 +165,10 @@ curl -sS -X PUT http://localhost:3000/api/shifts/book \
 - **Pass Criteria:**
   - Server always forces `kyc_status: 'pending'` and `is_active: false`; raw phone and bank account numbers never appear unmasked in logs.
 
-### Test 10: Complete SmartRUN Flowchart (Splash -> Onboarding -> Delivery Lifecycle -> Earnings Sync)
+### Test 10: Complete SmartRun Rider Delivery Lifecycle & Earnings Sync
 - **Action:**
-  1. Launch app at `/` -> verify `Splash Screen` advances to `Welcome / Onboarding` (`Already registered with SmartRUN?`) with `Yes, Sign In with Mobile OTP`, `No, Register as New Partner`, and `Continue to Partner Dashboard`.
-  2. Enter Partner Dashboard -> toggle `Online/Offline` switch to `Offline` -> verify `You are Offline` screen blocks incoming alerts; toggle back to `Online` -> verify `Waiting for Delivery Request` transitions to `New Order Alert` (`#SR-9401`) with countdown and Sound/Vibration status.
+  1. Launch app at `/` -> confirm Partner Dashboard opens directly (no intermediate welcome/onboarding blocker) and `Profile -> Sign In` opens the redesigned `LoginPage`.
+  2. In `Order` tab -> toggle `Online/Offline` switch to `Offline` -> verify `You are Offline` screen blocks incoming alerts; toggle back to `Online` -> verify `Waiting for Delivery Request` transitions to `New Order Alert` (`#SR-9401`) with countdown and Sound/Vibration status.
   3. Tap `Decline` -> verify return to waiting and dispatch of next order (`#SR-9402`); tap `Accept Order` -> progress through `Navigate to Store / Warehouse` -> `Arrive at Pickup Location` -> `Verify Order & Items`.
   4. Attempt tapping `Confirm Pickup` before checking all item checkboxes -> verify button remains disabled until every item is verified.
   5. Confirm pickup -> `Navigate to Customer` -> `Arrive at Customer Location` -> `Verify Delivery OTP / Recipient` -> submit invalid OTP `0000` -> verify inline alert and attempt counter decrement (locks after 5 failed tries).
