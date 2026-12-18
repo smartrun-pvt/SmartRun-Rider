@@ -191,12 +191,14 @@ The following files, components, and layout blocks have been verified, styled ac
   - **Profile Section 2 — Modular Menu & Dedicated Sub-Pages (`src/components/profile/*`):**
     - Ordered buttons with individual logos, each wired to its own dedicated file and simple sub-page (with tailless `ChevronLeft` header back navigation):
       1. `Earning` (`ProfileEarningPage.tsx`)
-      2. `Setting` (`ProfileSettingsPage.tsx`)
-      3. `Privacy Policy` (`PrivacyPolicyPage.tsx`)
-      4. `Terms of Services` (`TermsOfServicePage.tsx`)
-      5. `Rider Policy / Delivery Policy` (`RiderDeliveryPolicyPage.tsx`)
-      6. `Account Delete` (`AccountDeletePage.tsx` — requires typing `DELETE` when logged in)
-      7. Single merged auth button with icon logo: displays Green `Sign In` (`LoginPage.tsx`) when logged out and Red `Sign Out` (`SignOutPage.tsx`) when logged in.
+      2. `Document` (`DocumentsKycPage.tsx`)
+      3. `Notifications` (`NotificationsPage.tsx`)
+      4. `Setting` (`ProfileSettingsPage.tsx`)
+      5. `Privacy Policy` (`PrivacyPolicyPage.tsx`)
+      6. `Terms of Services` (`TermsOfServicePage.tsx`)
+      7. `Delivery policy` (`RiderDeliveryPolicyPage.tsx`)
+      8. `Account Delete` (`AccountDeletePage.tsx` — requires typing `DELETE` when logged in)
+      9. Single merged auth button with icon logo: displays Green `Sign In` (`LoginPage.tsx`) when logged out and Red `Sign Out` (`SignOutPage.tsx`) when logged in.
 
 ---
 

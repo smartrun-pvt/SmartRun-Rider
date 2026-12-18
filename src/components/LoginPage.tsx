@@ -906,7 +906,7 @@ export function LoginPage({
               <div className="bg-white border-b border-slate-200 px-5 py-3.5 flex items-center justify-between">
                 <h2 className="text-sm font-bold text-slate-950">
                   {activePolicyModal === 'rider'
-                    ? 'Rider Policy / Delivery Policy'
+                    ? 'Delivery policy'
                     : activePolicyModal === 'terms'
                       ? 'Terms of Service'
                       : 'Privacy Policy'}
