@@ -30,7 +30,7 @@ export const INITIAL_NOTIFICATIONS: PartnerNotificationItem[] = [
   {
     id: 'notif-4',
     title: 'KYC & Document Compliance',
-    body: 'Keep your Driving License, Aadhaar, PAN, and Bank details up to date under Document.',
+    body: 'Keep your Driving License, Aadhaar, PAN, and Bank details up to date under Documents & KYC.',
     time: '2 days ago',
     category: 'kyc',
     unread: false,

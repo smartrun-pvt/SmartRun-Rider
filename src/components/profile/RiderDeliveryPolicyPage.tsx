@@ -9,7 +9,7 @@ export function RiderDeliveryPolicyPage({ onOpenSupport }: RiderDeliveryPolicyPa
     <div className="max-w-2xl mx-auto space-y-5 pt-1">
       <article className="bg-white rounded-2xl border border-slate-200/90 p-5 sm:p-6 space-y-5 text-sm text-slate-700 leading-relaxed">
         <div className="pb-3 border-b border-slate-100">
-          <h2 className="text-base font-bold text-slate-900">Delivery policy</h2>
+          <h2 className="text-base font-bold text-slate-900">Rider Policy / Delivery Policy</h2>
           <p className="text-xs text-slate-500 mt-1">
             SmartRun 60-Min Electrical Equipment Delivery Guidelines
           </p>

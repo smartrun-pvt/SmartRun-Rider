@@ -15,7 +15,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  RecaptchaVerifier,
   signInWithPhoneNumber,
   signOut,
   type ConfirmationResult,
@@ -23,10 +22,14 @@ import {
 import { riderApi, ApiError } from '../lib/apiClient';
 import {
   auth,
+  createPhoneRecaptchaSession,
   formatDisplayPhone,
   formatFirebaseAuthError,
   formatIndianPhoneE164,
+  resolvePhoneAuthError,
   syncRiderProfileToFirestore,
+  type PhoneRecaptchaSession,
+  type RecaptchaMode,
 } from '../lib/firebase';
 import { RiderDeliveryPolicyPage } from './profile/RiderDeliveryPolicyPage';
 import { TermsOfServicePage } from './profile/TermsOfServicePage';
@@ -99,6 +102,9 @@ export function LoginPage({
   const [resendSeconds, setResendSeconds] = useState<number>(0);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [missingDomain, setMissingDomain] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState<boolean>(false);
+  const [recaptchaMode, setRecaptchaMode] = useState<RecaptchaMode>('invisible');
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
   // Policy acknowledgments & sequential pink border highlight animation
@@ -112,32 +118,77 @@ export function LoginPage({
   const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
   const recaptchaContainerRef = useRef<HTMLDivElement | null>(null);
-  const recaptchaVerifierRef = useRef<RecaptchaVerifier | null>(null);
+  const recaptchaSessionRef = useRef<PhoneRecaptchaSession | null>(null);
   const confirmationResultRef = useRef<ConfirmationResult | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const recaptchaRequestIdRef = useRef<number>(0);
   const policyAnimTimersRef = useRef<number[]>([]);
 
-  const resetRecaptcha = () => {
-    try {
-      recaptchaVerifierRef.current?.clear();
-    } catch {
-      // Ignore cleanup errors from detached widgets
-    }
-    recaptchaVerifierRef.current = null;
-    if (recaptchaContainerRef.current) {
-      recaptchaContainerRef.current.innerHTML = '';
+  const clearAuthError = () => {
+    setErrorMsg(null);
+    setMissingDomain(null);
+    setCopiedDomain(false);
+  };
+
+  const hideRecaptcha = () => {
+    recaptchaSessionRef.current?.hide();
+  };
+
+  const resetRecaptcha = (destroySession = false) => {
+    const current = recaptchaSessionRef.current;
+    if (!current) return;
+    if (destroySession) {
+      current.destroy();
+      recaptchaSessionRef.current = null;
+    } else {
+      current.reset();
     }
   };
 
-  const getRecaptchaVerifier = (): RecaptchaVerifier => {
-    resetRecaptcha();
-    if (!recaptchaContainerRef.current) {
-      throw new Error('Verification widget is not ready. Please try again.');
+  const handleCopyMissingDomain = async () => {
+    if (!missingDomain) return;
+    try {
+      await navigator.clipboard.writeText(missingDomain);
+      setCopiedDomain(true);
+      window.setTimeout(() => setCopiedDomain(false), 2000);
+    } catch {
+      // Clipboard API unavailable in restricted contexts
     }
-    const verifier = new RecaptchaVerifier(auth, recaptchaContainerRef.current, {
-      size: 'invisible',
+  };
+
+  const ensureRecaptchaSession = async (mode: RecaptchaMode): Promise<PhoneRecaptchaSession> => {
+    const existing = recaptchaSessionRef.current;
+    if (existing && !existing.isDestroyed && existing.mode === mode) {
+      existing.reset();
+      existing.prepare();
+      return existing;
+    }
+
+    if (existing) {
+      resetRecaptcha(true);
+    }
+
+    const requestId = ++recaptchaRequestIdRef.current;
+    const session = await createPhoneRecaptchaSession(recaptchaContainerRef.current, {
+      hostId: 'smartrun-recaptcha-host-login',
+      mode,
+      onExpired: () => {
+        if (!isMountedRef.current) return;
+        setErrorMsg('reCAPTCHA verification expired. Please try sending the OTP again.');
+      },
+      onError: () => {
+        if (!isMountedRef.current) return;
+        setErrorMsg('reCAPTCHA could not load. Check your connection or browser blockers and retry.');
+      },
     });
-    recaptchaVerifierRef.current = verifier;
-    return verifier;
+
+    if (!isMountedRef.current || requestId !== recaptchaRequestIdRef.current) {
+      session.destroy();
+      throw new DOMException('Verification canceled', 'AbortError');
+    }
+
+    recaptchaSessionRef.current = session;
+    return session;
   };
 
   useEffect(() => {
@@ -177,9 +228,12 @@ export function LoginPage({
   };
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      recaptchaRequestIdRef.current += 1;
       abortControllerRef.current?.abort();
-      resetRecaptcha();
+      hideRecaptcha();
       policyAnimTimersRef.current.forEach((id) => window.clearTimeout(id));
     };
   }, []);
@@ -257,11 +311,13 @@ export function LoginPage({
     if (errorMsg) setErrorMsg(null);
   };
 
-  const dispatchPhoneOtp = async (isResend: boolean) => {
+  const dispatchPhoneOtp = async (isResend: boolean, mode: RecaptchaMode) => {
     const e164Phone = formatIndianPhoneE164(phoneDigits);
-    const verifier = getRecaptchaVerifier();
-    const confirmationResult = await signInWithPhoneNumber(auth, e164Phone, verifier);
+    const session = await ensureRecaptchaSession(mode);
+    const confirmationResult = await signInWithPhoneNumber(auth, e164Phone, session.verifier);
     confirmationResultRef.current = confirmationResult;
+    setRecaptchaMode('invisible');
+    setMissingDomain(null);
     setStep('otp');
     setOtpDigits(['', '', '', '', '', '']);
     setResendSeconds(30);
@@ -275,30 +331,47 @@ export function LoginPage({
     }, 120);
   };
 
+  const handleOtpDispatchError = async (err: unknown, usedMode: RecaptchaMode) => {
+    if (err instanceof DOMException && err.name === 'AbortError') return;
+    resetRecaptcha(false);
+    const resolved = await resolvePhoneAuthError(err, {
+      usedVisibleMode: usedMode === 'normal',
+    });
+    if (!isMountedRef.current) return;
+    setMissingDomain(resolved.missingDomain);
+    if (resolved.shouldUseVisibleRecaptcha) {
+      resetRecaptcha(true);
+      setRecaptchaMode('normal');
+    }
+    setErrorMsg(resolved.message);
+  };
+
   const handleSendOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
 
     if (!isPhoneValid) {
+      setMissingDomain(null);
       setErrorMsg('Enter a valid 10-digit mobile number starting with 6–9.');
       return;
     }
 
     if (!allAgreed) {
+      setMissingDomain(null);
       setErrorMsg('Agree to our policy.');
       triggerPolicyAttentionAnimation();
       return;
     }
 
-    setErrorMsg(null);
+    clearAuthError();
     setInfoMsg(null);
     setIsSubmitting(true);
 
+    const activeMode = recaptchaMode;
     try {
-      await dispatchPhoneOtp(false);
+      await dispatchPhoneOtp(false, activeMode);
     } catch (err) {
-      resetRecaptcha();
-      setErrorMsg(formatFirebaseAuthError(err));
+      await handleOtpDispatchError(err, activeMode);
     } finally {
       setIsSubmitting(false);
     }
@@ -362,15 +435,15 @@ export function LoginPage({
 
   const handleResendOtp = async () => {
     if (resendSeconds > 0 || isSubmitting) return;
-    setErrorMsg(null);
+    clearAuthError();
     setInfoMsg(null);
     setIsSubmitting(true);
 
+    const activeMode = recaptchaMode;
     try {
-      await dispatchPhoneOtp(true);
+      await dispatchPhoneOtp(true, activeMode);
     } catch (err) {
-      resetRecaptcha();
-      setErrorMsg(formatFirebaseAuthError(err));
+      await handleOtpDispatchError(err, activeMode);
     } finally {
       setIsSubmitting(false);
     }
@@ -598,7 +671,18 @@ export function LoginPage({
                     className="flex items-start gap-2.5 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium"
                   >
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                    <span>{errorMsg}</span>
+                    <div className="space-y-2 min-w-0">
+                      <span className="block break-words">{errorMsg}</span>
+                      {missingDomain && (
+                        <button
+                          type="button"
+                          onClick={handleCopyMissingDomain}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-red-200 text-red-800 hover:bg-red-100/70 text-[11px] font-semibold transition cursor-pointer"
+                        >
+                          <span>{copiedDomain ? 'Copied domain' : `Copy ${missingDomain}`}</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -852,7 +936,18 @@ export function LoginPage({
                     className="flex items-start gap-2.5 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium"
                   >
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                    <span>{errorMsg}</span>
+                    <div className="space-y-2 min-w-0">
+                      <span className="block break-words">{errorMsg}</span>
+                      {missingDomain && (
+                        <button
+                          type="button"
+                          onClick={handleCopyMissingDomain}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-red-200 text-red-800 hover:bg-red-100/70 text-[11px] font-semibold transition cursor-pointer"
+                        >
+                          <span>{copiedDomain ? 'Copied domain' : `Copy ${missingDomain}`}</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -906,7 +1001,7 @@ export function LoginPage({
               <div className="bg-white border-b border-slate-200 px-5 py-3.5 flex items-center justify-between">
                 <h2 className="text-sm font-bold text-slate-950">
                   {activePolicyModal === 'rider'
-                    ? 'Delivery policy'
+                    ? 'Rider Policy / Delivery Policy'
                     : activePolicyModal === 'terms'
                       ? 'Terms of Service'
                       : 'Privacy Policy'}
@@ -937,7 +1032,12 @@ export function LoginPage({
         )}
       </AnimatePresence>
 
-      <div ref={recaptchaContainerRef} className="sr-only" />
+      <div
+        id="login-recaptcha-container"
+        ref={recaptchaContainerRef}
+        className="hidden"
+        aria-hidden="true"
+      />
     </div>
   );
 }

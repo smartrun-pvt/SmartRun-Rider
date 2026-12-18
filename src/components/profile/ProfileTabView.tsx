@@ -44,7 +44,7 @@ export function getProfileSubPageTitle(subPage: ProfileSubPage): string {
     case 'earning':
       return 'Earning';
     case 'documents':
-      return 'Document';
+      return 'Documents & KYC';
     case 'notifications':
       return 'Notifications';
     case 'setting':
@@ -54,7 +54,7 @@ export function getProfileSubPageTitle(subPage: ProfileSubPage): string {
     case 'terms_of_service':
       return 'Terms of Services';
     case 'rider_policy':
-      return 'Delivery policy';
+      return 'Rider Policy / Delivery Policy';
     case 'account_delete':
       return 'Account Delete';
     case 'sign_out':
@@ -224,7 +224,7 @@ export function ProfileTabView({
     },
     {
       id: 'documents',
-      label: 'Document',
+      label: 'Documents & KYC',
       Icon: FileCheck2,
       iconBg: 'bg-teal-50',
       iconColor: 'text-teal-700',
@@ -259,7 +259,7 @@ export function ProfileTabView({
     },
     {
       id: 'rider_policy',
-      label: 'Delivery policy',
+      label: 'Rider Policy / Delivery Policy',
       Icon: Bike,
       iconBg: 'bg-rose-50',
       iconColor: 'text-[#7A1C35]',

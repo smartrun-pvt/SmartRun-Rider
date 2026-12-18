@@ -37,6 +37,7 @@ import {
 } from './components/profile/ProfileTabView';
 import { INITIAL_NOTIFICATIONS } from './components/profile/NotificationsPage';
 import { OrderWorkflowView } from './components/OrderWorkflowView';
+import { OnboardingFlow } from './components/OnboardingFlow';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { riderApi, ApiError, getRiderAccessToken } from './lib/apiClient';
 import { auth, formatDisplayPhone, getRiderProfileFromFirestore } from './lib/firebase';
@@ -2119,6 +2120,28 @@ function getNormalizedPathname(): string {
   return window.location.pathname.replace(/\/+$/, '') || '/';
 }
 
+function shouldShowOnboardingOnBoot(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = getNormalizedPathname();
+  if (path === '/login' || path === '/register') return false;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('autostart') === '1') return false;
+  if (params.get('onboarding') === '1') return true;
+  try {
+    return window.sessionStorage.getItem('smartrun_onboarding_seen') !== '1';
+  } catch {
+    return true;
+  }
+}
+
+function markOnboardingSeen(): void {
+  try {
+    window.sessionStorage.setItem('smartrun_onboarding_seen', '1');
+  } catch {
+    // Ignore storage restriction in private/sandboxed frames
+  }
+}
+
 function navigateToPath(path: '/' | '/login' | '/register', replace = false): void {
   if (typeof window === 'undefined') return;
   if (getNormalizedPathname() !== path) {
@@ -2156,7 +2179,8 @@ export default function App() {
   );
   const [isSupportOpen, setIsSupportOpen] = useState<boolean>(false);
 
-  // Rider authentication & Profile sub-page states (starts signed out -> Demo details shown; supports /login and /register)
+  // Rider authentication & Profile sub-page states (supports Splash/Welcome onboarding, /login, and /register)
+  const [isOnboardingOpen, setIsOnboardingOpen] = useState<boolean>(shouldShowOnboardingOnBoot);
   const [isLoginPageOpen, setIsLoginPageOpen] = useState<boolean>(
     () => getNormalizedPathname() === '/login'
   );
@@ -2296,7 +2320,9 @@ export default function App() {
   };
 
   const handleLoginSuccess = (rider: SignedInRider) => {
+    markOnboardingSeen();
     setSignedInRider(rider);
+    setIsOnboardingOpen(false);
     setIsLoginPageOpen(false);
     setIsRegisterPageOpen(false);
     setActiveTab('order');
@@ -2508,6 +2534,8 @@ export default function App() {
             showProfileToast('Application submitted for admin verification');
           }}
           onEnterDashboard={() => {
+            markOnboardingSeen();
+            setIsOnboardingOpen(false);
             setIsRegisterPageOpen(false);
             setIsLoginPageOpen(false);
             setActiveTab('order');
@@ -2529,6 +2557,30 @@ export default function App() {
             navigateToPath('/register');
           }}
           initialPhone={signedInRider?.phone}
+        />
+      ) : isOnboardingOpen ? (
+        <OnboardingFlow
+          onSelectLogin={() => {
+            markOnboardingSeen();
+            setIsOnboardingOpen(false);
+            setIsRegisterPageOpen(false);
+            setIsLoginPageOpen(true);
+            navigateToPath('/login');
+          }}
+          onSelectRegister={() => {
+            markOnboardingSeen();
+            setIsOnboardingOpen(false);
+            setIsLoginPageOpen(false);
+            setIsRegisterPageOpen(true);
+            navigateToPath('/register');
+          }}
+          onEnterDashboard={() => {
+            markOnboardingSeen();
+            setIsOnboardingOpen(false);
+            setActiveTab('order');
+            navigateToPath('/');
+          }}
+          onOpenSupport={() => setIsSupportOpen(true)}
         />
       ) : (
         <>
