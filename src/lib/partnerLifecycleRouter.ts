@@ -6,6 +6,7 @@ import { logger } from './logger';
 import { formatZodError } from './schemas';
 import { getServerEnv } from './env';
 import { buildClearRefreshCookieHeader } from './partnerSecurity';
+import { revokeAllPartnerRefreshSessions } from './mobileAuth';
 import { canDeletePartnerAccount, formatRelativeNotificationTime, toIstWallDate } from './stage9Helpers';
 
 function isSecureCookieRequest(req: Request): boolean {
@@ -390,6 +391,37 @@ export function createPartnerLifecycleRouter(): Router {
     }
   });
 
+  // DELETE /api/partner/push-token (unlinks device token for authenticated partner on logout)
+  router.delete('/partner/push-token', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const tokenRaw = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      if (tokenRaw.length < 20 || tokenRaw.length > 1024) {
+        res.status(400).json({
+          success: false,
+          error: 'Valid device push token is required to unlink.',
+        });
+        return;
+      }
+
+      const riderId = req.rider!.id;
+      const supabaseAdmin = getSupabaseAdmin();
+      const { error } = await supabaseAdmin
+        .from('partner_push_tokens')
+        .delete()
+        .eq('partner_id', riderId)
+        .eq('token', tokenRaw);
+
+      if (error && !isMissingTableOrCol(error)) {
+        res.status(502).json({ success: false, error: 'Failed to unlink push token' });
+        return;
+      }
+
+      res.status(200).json({ success: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // GET /api/partner/support-tickets
   router.get('/partner/support-tickets', requireRider, async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -536,8 +568,15 @@ export function createPartnerLifecycleRouter(): Router {
         return;
       }
 
-      // Remove push tokens and write audit log best-effort
-      await supabaseAdmin.from('partner_push_tokens').delete().eq('partner_id', rider.id);
+      // Remove push tokens, revoke native refresh sessions, and write audit log best-effort
+      await Promise.all([
+        supabaseAdmin.from('partner_push_tokens').delete().eq('partner_id', rider.id),
+        revokeAllPartnerRefreshSessions({
+          supabaseAdmin,
+          partnerId: rider.id,
+          reason: 'partner_self_delete',
+        }),
+      ]);
       await supabaseAdmin.from('partner_audit_logs').insert({
         actor_id: rider.id,
         actor_role: 'partner',

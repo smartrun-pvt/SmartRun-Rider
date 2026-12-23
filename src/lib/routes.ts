@@ -38,6 +38,17 @@ import { createPartnerLifecycleRouter } from './partnerLifecycleRouter';
 import { createAdminRouter } from './adminRouter';
 import { getIstBucketInfo } from './stage9Helpers';
 import { locationThrottleGuard } from './guards';
+import { KOLKATA_HUBS } from './kolkataHubs';
+import {
+  NATIVE_REFRESH_TTL_SECONDS,
+  issueNativeRefreshSession,
+  lookupNativeRefreshSession,
+  resolveAuthClientType,
+  revokeNativeRefreshSessionById,
+  revokeNativeRefreshSessionByToken,
+  sanitizeDeviceId,
+  sanitizeMobilePlatform,
+} from './mobileAuth';
 import type {
   DeliveryPartnerRow,
   RiderEarningRow,
@@ -262,6 +273,37 @@ export function createApiRouter(): Router {
   });
 
   router.use(apiRateLimiter);
+
+  // =========================================================================
+  // 0. PUBLIC APP CONFIG: GET /api/app/config
+  // Non-secret runtime metadata for Android force-update gating & hub registry
+  // =========================================================================
+  router.get('/app/config', (_req: Request, res: Response) => {
+    const minVersionCode = Math.max(1, Number(process.env.ANDROID_MIN_VERSION_CODE) || 1);
+    const latestVersionCode = Math.max(minVersionCode, Number(process.env.ANDROID_LATEST_VERSION_CODE) || minVersionCode);
+    const forceUpdate = String(process.env.ANDROID_FORCE_UPDATE_ENABLED || '').trim().toLowerCase() === 'true';
+
+    res.status(200).json({
+      success: true,
+      android: {
+        minVersionCode,
+        latestVersionCode,
+        forceUpdate,
+      },
+      features: {
+        maskedCallingEnabled: Boolean(process.env.MASKED_CALL_PROXY_NUMBER?.trim()),
+        fcmConfigured: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT?.trim()),
+        supportedLanguages: ['en', 'hi', 'bn'],
+      },
+      hubs: Object.entries(KOLKATA_HUBS).map(([key, hub]) => ({
+        key,
+        name: hub.name,
+        address: hub.address,
+        coords: hub.coords,
+      })),
+      serverTime: new Date().toISOString(),
+    });
+  });
 
   // =========================================================================
   // 1. AUTH: POST /api/auth/login
@@ -521,20 +563,46 @@ export function createApiRouter(): Router {
         phone: masked,
       });
 
-      const refreshMaxAge = 30 * 24 * 60 * 60;
-      res.setHeader(
-        'Set-Cookie',
-        buildRefreshCookieHeader(sessionData.session.refresh_token, {
-          maxAgeSeconds: refreshMaxAge,
-          isSecureContext: isSecureCookieRequest(req),
-        })
-      );
+      const clientType = resolveAuthClientType({
+        headerValue: req.headers['x-client-type'],
+        bodyValue: req.body?.clientType,
+      });
+
+      const refreshMaxAge = NATIVE_REFRESH_TTL_SECONDS;
+      let returnedRefreshToken = '';
+      let nativeRefreshExpiresAt: string | null = null;
+
+      if (clientType === 'native') {
+        const env = getServerEnv();
+        const issued = await issueNativeRefreshSession({
+          supabaseAdmin,
+          partnerId: partner.id,
+          authUserId: sessionData.user?.id ?? authUserId,
+          supabaseRefreshToken: sessionData.session.refresh_token,
+          sessionSecret: env.sessionSecret,
+          deviceId: sanitizeDeviceId(req.body?.deviceId),
+          platform: sanitizeMobilePlatform(req.body?.platform),
+          ttlSeconds: refreshMaxAge,
+        });
+        returnedRefreshToken = issued.refreshToken;
+        nativeRefreshExpiresAt = issued.expiresAt;
+      } else {
+        res.setHeader(
+          'Set-Cookie',
+          buildRefreshCookieHeader(sessionData.session.refresh_token, {
+            maxAgeSeconds: refreshMaxAge,
+            isSecureContext: isSecureCookieRequest(req),
+          })
+        );
+      }
 
       res.status(200).json({
         success: true,
+        clientType,
         session: {
           access_token: sessionData.session.access_token,
-          refresh_token: '',
+          refresh_token: returnedRefreshToken,
+          refresh_expires_at: nativeRefreshExpiresAt,
           expires_in: sessionData.session.expires_in,
           expires_at: sessionData.session.expires_at,
           token_type: sessionData.session.token_type,
@@ -552,20 +620,59 @@ export function createApiRouter(): Router {
 
   // =========================================================================
   // 1A-2. SESSION REFRESH: POST /api/auth/refresh
-  // Exchanges HttpOnly refresh cookie for a fresh short-lived access token
+  // Exchanges HttpOnly refresh cookie (web) OR Keystore refresh token (native)
+  // for a fresh short-lived access token with rotation
   // =========================================================================
   router.post('/auth/refresh', authRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      if (!hasTrustedCsrfOrigin(req)) {
-        res.status(403).json({ success: false, error: 'Untrusted request origin' });
-        return;
-      }
+      const clientType = resolveAuthClientType({
+        headerValue: req.headers['x-client-type'],
+        bodyValue: req.body?.clientType,
+      });
 
-      const cookies = parseCookieHeader(req.headers.cookie);
-      const refreshToken = cookies[REFRESH_COOKIE_NAME];
-      if (!refreshToken) {
-        res.status(401).json({ success: false, error: 'No active session cookie' });
-        return;
+      const env = getServerEnv();
+      let refreshToken = '';
+      let managedSessionId: string | null = null;
+      let managedDeviceId: string | null = null;
+      let managedPlatform: 'android' | 'ios' | 'web' = 'android';
+      let supabaseAdmin: ReturnType<typeof getSupabaseAdmin>;
+
+      if (clientType === 'native') {
+        const presented = typeof req.body?.refreshToken === 'string'
+          ? req.body.refreshToken.trim()
+          : '';
+        if (!presented) {
+          res.status(401).json({ success: false, error: 'Refresh token is required' });
+          return;
+        }
+        supabaseAdmin = getSupabaseAdmin();
+        const lookup = await lookupNativeRefreshSession({
+          supabaseAdmin,
+          presentedToken: presented,
+          sessionSecret: env.sessionSecret,
+        });
+        if (!lookup.ok) {
+          res.status(401).json({ success: false, error: 'Session expired or revoked. Please sign in again.' });
+          return;
+        }
+        refreshToken = lookup.session.supabaseRefreshToken;
+        if (lookup.session.mode === 'managed') {
+          managedSessionId = lookup.session.sessionId ?? null;
+          managedDeviceId = lookup.session.deviceId ?? null;
+          managedPlatform = lookup.session.platform ?? 'android';
+        }
+      } else {
+        if (!hasTrustedCsrfOrigin(req)) {
+          res.status(403).json({ success: false, error: 'Untrusted request origin' });
+          return;
+        }
+        const cookies = parseCookieHeader(req.headers.cookie);
+        refreshToken = cookies[REFRESH_COOKIE_NAME] || '';
+        if (!refreshToken) {
+          res.status(401).json({ success: false, error: 'No active session cookie' });
+          return;
+        }
+        supabaseAdmin = getSupabaseAdmin();
       }
 
       const anonClient = createSupabaseAnonClient();
@@ -574,12 +681,19 @@ export function createApiRouter(): Router {
       });
 
       if (refreshError || !refreshed?.session || !refreshed.user) {
-        res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        if (managedSessionId) {
+          await revokeNativeRefreshSessionById({
+            supabaseAdmin,
+            sessionId: managedSessionId,
+            reason: 'supabase_refresh_failed',
+          });
+        } else if (clientType === 'web') {
+          res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        }
         res.status(401).json({ success: false, error: 'Session expired. Please sign in again.' });
         return;
       }
 
-      const supabaseAdmin = getSupabaseAdmin();
       const { data: partner, error: partnerError } = await supabaseAdmin
         .from('delivery_partners')
         .select('*')
@@ -587,14 +701,30 @@ export function createApiRouter(): Router {
         .maybeSingle<DeliveryPartnerRow>();
 
       if (partnerError || !partner) {
-        res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        if (managedSessionId) {
+          await revokeNativeRefreshSessionById({
+            supabaseAdmin,
+            sessionId: managedSessionId,
+            reason: 'partner_not_found',
+          });
+        } else if (clientType === 'web') {
+          res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        }
         res.status(403).json({ success: false, error: 'Not registered, contact support' });
         return;
       }
 
       const accountStatus = resolvePartnerAccountStatus(partner);
       if (accountStatus === 'suspended' || partner.is_active === false) {
-        res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        if (managedSessionId) {
+          await revokeNativeRefreshSessionById({
+            supabaseAdmin,
+            sessionId: managedSessionId,
+            reason: `account_${accountStatus}`,
+          });
+        } else if (clientType === 'web') {
+          res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        }
         res.status(403).json({
           success: false,
           error:
@@ -607,16 +737,52 @@ export function createApiRouter(): Router {
         return;
       }
 
+      if (clientType === 'native') {
+        if (managedSessionId) {
+          await revokeNativeRefreshSessionById({
+            supabaseAdmin,
+            sessionId: managedSessionId,
+            reason: 'rotated',
+          });
+        }
+        const issued = await issueNativeRefreshSession({
+          supabaseAdmin,
+          partnerId: partner.id,
+          authUserId: refreshed.user.id,
+          supabaseRefreshToken: refreshed.session.refresh_token,
+          sessionSecret: env.sessionSecret,
+          deviceId: sanitizeDeviceId(req.body?.deviceId) ?? managedDeviceId,
+          platform: req.body?.platform ? sanitizeMobilePlatform(req.body.platform) : managedPlatform,
+          ttlSeconds: NATIVE_REFRESH_TTL_SECONDS,
+        });
+
+        res.status(200).json({
+          success: true,
+          clientType: 'native',
+          session: {
+            access_token: refreshed.session.access_token,
+            refresh_token: issued.refreshToken,
+            refresh_expires_at: issued.expiresAt,
+            expires_in: refreshed.session.expires_in,
+            expires_at: refreshed.session.expires_at,
+            token_type: refreshed.session.token_type,
+          },
+          partner: toSanitizedProfile(partner),
+        });
+        return;
+      }
+
       res.setHeader(
         'Set-Cookie',
         buildRefreshCookieHeader(refreshed.session.refresh_token, {
-          maxAgeSeconds: 30 * 24 * 60 * 60,
+          maxAgeSeconds: NATIVE_REFRESH_TTL_SECONDS,
           isSecureContext: isSecureCookieRequest(req),
         })
       );
 
       res.status(200).json({
         success: true,
+        clientType: 'web',
         session: {
           access_token: refreshed.session.access_token,
           expires_in: refreshed.session.expires_in,
@@ -632,9 +798,32 @@ export function createApiRouter(): Router {
 
   // =========================================================================
   // 1A-3. LOGOUT: POST /api/auth/logout
-  // Clears HttpOnly refresh cookie and revokes Supabase session if Bearer supplied
+  // Clears HttpOnly refresh cookie (web) and revokes native refresh session if supplied
   // =========================================================================
   router.post('/auth/logout', async (req: Request, res: Response) => {
+    const clientType = resolveAuthClientType({
+      headerValue: req.headers['x-client-type'],
+      bodyValue: req.body?.clientType,
+    });
+
+    if (clientType === 'native') {
+      const presented = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
+      if (presented) {
+        try {
+          const supabaseAdmin = getSupabaseAdmin();
+          await revokeNativeRefreshSessionByToken({
+            supabaseAdmin,
+            presentedToken: presented,
+            reason: 'user_logout',
+          });
+        } catch {
+          // Best-effort revocation when backend secrets are unset
+        }
+      }
+      res.status(200).json({ success: true });
+      return;
+    }
+
     if (!hasTrustedCsrfOrigin(req)) {
       res.status(403).json({ success: false, error: 'Untrusted request origin' });
       return;

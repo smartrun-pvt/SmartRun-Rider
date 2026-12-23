@@ -11,6 +11,8 @@ import {
   evaluateOrderAssignmentEligibility,
   maskSensitiveAdminFields,
 } from './adminRbac';
+import { dispatchPartnerPushBestEffort, type PushEventType } from './fcmDispatcher';
+import { revokeAllPartnerRefreshSessions } from './mobileAuth';
 
 const ACTIVE_DELIVERY_STATUSES = [
   'assigned',
@@ -159,6 +161,9 @@ async function notifyPartnerBestEffort(params: {
   title: string;
   body: string;
   category: 'alert' | 'shift' | 'payout' | 'kyc';
+  eventType?: PushEventType;
+  data?: Record<string, string | number | boolean | null | undefined>;
+  priority?: 'high' | 'normal';
 }): Promise<void> {
   try {
     const supabaseAdmin = getSupabaseAdmin();
@@ -175,6 +180,21 @@ async function notifyPartnerBestEffort(params: {
         code: error.code,
       });
     }
+    const pushEvent: PushEventType =
+      params.eventType ??
+      (params.category === 'kyc'
+        ? 'kyc_updated'
+        : params.category === 'payout'
+          ? 'incentive'
+          : 'announcement');
+    await dispatchPartnerPushBestEffort(supabaseAdmin, {
+      partnerId: params.partnerId,
+      eventType: pushEvent,
+      title: params.title,
+      body: params.body,
+      data: params.data,
+      priority: params.priority,
+    });
   } catch {
     // Non-blocking best-effort notification
   }
@@ -292,14 +312,27 @@ export function createAdminRouter(): Router {
         const [docsRes, payoutRes] = await Promise.all([
           supabaseAdmin
             .from('partner_documents')
-            .select('id, doc_type, storage_key, mime_type, status, rejection_reason, uploaded_at')
+            .select('id, doc_type, storage_key, mime_type, status, rejection_note, uploaded_at')
             .eq('partner_id', partnerId),
           supabaseAdmin
             .from('partner_payout_accounts')
-            .select('id, payout_method, account_holder, bank_ifsc, bank_account_masked, upi_masked, verification_status, updated_at')
+            .select('id, payout_method, account_holder, ifsc_code, account_last4, upi_masked, is_verified, updated_at')
             .eq('partner_id', partnerId)
             .maybeSingle(),
         ]);
+
+        if (docsRes.error && !isMissingTableOrCol(docsRes.error)) {
+          logger.warn('Failed loading partner_documents for admin detail', {
+            partnerId,
+            code: docsRes.error.code,
+          });
+        }
+        if (payoutRes.error && !isMissingTableOrCol(payoutRes.error)) {
+          logger.warn('Failed loading partner_payout_accounts for admin detail', {
+            partnerId,
+            code: payoutRes.error.code,
+          });
+        }
 
         const rawDocs = !docsRes.error && Array.isArray(docsRes.data) ? docsRes.data : [];
         const documents = await Promise.all(
@@ -498,6 +531,13 @@ export function createAdminRouter(): Router {
             action: action === 'activate' ? 'admin_partner_activated' : 'admin_partner_suspended',
             metadata: { reason: reason ?? null },
           }),
+          action === 'suspend'
+            ? revokeAllPartnerRefreshSessions({
+                supabaseAdmin,
+                partnerId,
+                reason: 'admin_suspended',
+              })
+            : Promise.resolve(),
           notifyPartnerBestEffort({
             partnerId,
             title: action === 'activate' ? 'Account Reactivated' : 'Account Suspended',
@@ -506,6 +546,8 @@ export function createAdminRouter(): Router {
                 ? 'Your SmartRUN partner account is active again. Welcome back.'
                 : `Your account was suspended: ${reason ?? 'Contact Kolkata dispatch support.'}`,
             category: 'alert',
+            eventType: 'partner_status',
+            priority: 'high',
           }),
         ]);
 
@@ -597,13 +639,16 @@ export function createAdminRouter(): Router {
             .limit(200),
           supabaseAdmin
             .from('delivery_otp_attempts')
-            .select('delivery_id, partner_id, attempts')
-            .gte('attempts', 5),
+            .select('delivery_id, partner_id, failed_attempts')
+            .gte('failed_attempts', 5),
         ]);
 
         if (deliveriesRes.error) {
           res.status(502).json({ success: false, error: 'Failed loading active deliveries.' });
           return;
+        }
+        if (lockoutsRes.error && !isMissingTableOrCol(lockoutsRes.error)) {
+          logger.warn('Failed loading delivery_otp_attempts lockouts', { code: lockoutsRes.error.code });
         }
 
         const lockedDeliveryIds = new Set<string>(
@@ -696,12 +741,12 @@ export function createAdminRouter(): Router {
           .from('deliveries')
           .update({
             delivery_partner_id: partnerId,
-            status: 'assigned',
-            assignment_expires_at: expiresIso,
+            status: 'offered',
+            offer_expires_at: expiresIso,
             updated_at: nowIso,
           })
           .eq('id', orderId)
-          .select('id, status, delivery_partner_id, assignment_expires_at, updated_at')
+          .select('id, status, delivery_partner_id, offer_expires_at, updated_at')
           .maybeSingle();
 
         if (updateRes.error && isMissingTableOrCol(updateRes.error)) {
@@ -709,7 +754,7 @@ export function createAdminRouter(): Router {
             .from('deliveries')
             .update({
               delivery_partner_id: partnerId,
-              status: 'assigned',
+              status: 'offered',
               updated_at: nowIso,
             })
             .eq('id', orderId)
@@ -737,9 +782,12 @@ export function createAdminRouter(): Router {
           }),
           notifyPartnerBestEffort({
             partnerId,
-            title: 'New Delivery Assigned',
-            body: `Order #${orderId} has been assigned to you by SmartRUN dispatch.`,
+            title: 'New Delivery Offer',
+            body: `Order #${orderId} is offered to you. Accept before timer expires.`,
             category: 'alert',
+            eventType: 'order_offered',
+            priority: 'high',
+            data: { orderId, offerExpiresAt: expiresIso, timeoutSeconds },
           }),
         ]);
 
@@ -747,7 +795,8 @@ export function createAdminRouter(): Router {
           success: true,
           orderId,
           partnerId,
-          status: 'assigned',
+          status: 'offered',
+          offerExpiresAt: expiresIso,
           assignmentExpiresAt: expiresIso,
           updatedAt: nowIso,
         });
@@ -999,6 +1048,8 @@ export function createAdminRouter(): Router {
                 title: `Support Ticket ${status.replace('_', ' ')}`,
                 body: note || `Your ticket "${String(updated.subject ?? 'Support request')}" is now ${status.replace('_', ' ')}.`,
                 category: 'alert',
+                eventType: 'support_update',
+                data: { ticketId, status },
               })
             : Promise.resolve(),
         ]);

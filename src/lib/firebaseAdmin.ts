@@ -59,7 +59,7 @@ function parseServiceAccount(raw: string): ServiceAccount {
   };
 }
 
-function getFirebaseAdminApp(): { app: App; hasServiceAccount: boolean } {
+export function getFirebaseAdminApp(): { app: App; hasServiceAccount: boolean } {
   const { firebaseServiceAccount } = getServerEnv();
 
   if (firebaseServiceAccount) {
