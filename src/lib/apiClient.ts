@@ -298,6 +298,7 @@ export const riderApi = {
   getOrders(signal?: AbortSignal) {
     return apiRequest<{
       success: boolean;
+      serverTime?: string;
       orders: unknown[];
     }>('/api/orders', { signal });
   },
@@ -311,6 +312,62 @@ export const riderApi = {
     }>(`/api/orders/${encodeURIComponent(orderId)}/accept`, {
       method: 'POST',
       body: { action },
+      signal,
+    });
+  },
+
+  timeoutOffer(orderId: string, signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      orderId: string;
+      status: 'pending';
+      reassigned: boolean;
+      updatedAt: string;
+    }>(`/api/orders/${encodeURIComponent(orderId)}/timeout`, {
+      method: 'POST',
+      signal,
+    });
+  },
+
+  markArrivedPickup(orderId: string, signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      orderId: string;
+      status: 'arrived_pickup';
+      updatedAt: string;
+    }>(`/api/orders/${encodeURIComponent(orderId)}/arrived-pickup`, {
+      method: 'POST',
+      signal,
+    });
+  },
+
+  markArrivedCustomer(orderId: string, signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      orderId: string;
+      status: 'arrived_customer';
+      updatedAt: string;
+    }>(`/api/orders/${encodeURIComponent(orderId)}/arrived-customer`, {
+      method: 'POST',
+      signal,
+    });
+  },
+
+  getDeliveryProofUploadUrl(
+    orderId: string,
+    payload: { mimeType: 'image/jpeg' | 'image/png' | 'image/webp'; fileSizeBytes: number },
+    signal?: AbortSignal
+  ) {
+    return apiRequest<{
+      success: boolean;
+      bucket: string;
+      storageKey: string;
+      uploadUrl: string;
+      token: string;
+      expiresIn: number;
+    }>(`/api/orders/${encodeURIComponent(orderId)}/proof-url`, {
+      method: 'POST',
+      body: payload,
       signal,
     });
   },
@@ -331,7 +388,13 @@ export const riderApi = {
   completeDelivery(
     orderId: string,
     otp: string,
-    options?: { proofUrl?: string; recipientName?: string },
+    options?: {
+      proofUrl?: string;
+      proofStorageKey?: string;
+      recipientName?: string;
+      codCollected?: boolean;
+      codAmount?: number;
+    },
     signal?: AbortSignal
   ) {
     return apiRequest<{
@@ -344,8 +407,24 @@ export const riderApi = {
       body: {
         otp,
         ...(options?.proofUrl ? { proofUrl: options.proofUrl } : {}),
+        ...(options?.proofStorageKey ? { proofStorageKey: options.proofStorageKey } : {}),
         ...(options?.recipientName ? { recipientName: options.recipientName } : {}),
+        ...(options?.codCollected !== undefined ? { codCollected: options.codCollected } : {}),
+        ...(options?.codAmount !== undefined ? { codAmount: options.codAmount } : {}),
       },
+      signal,
+    });
+  },
+
+  getCustomerContact(orderId: string, signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      orderId: string;
+      customerName: string;
+      maskedPhone: string;
+      callMode: 'masked_proxy' | 'unavailable';
+      proxyNumber: string | null;
+    }>(`/api/orders/${encodeURIComponent(orderId)}/contact`, {
       signal,
     });
   },
@@ -437,6 +516,130 @@ export const riderApi = {
       method: 'PUT',
       body: { dateId, slotId, action },
       signal,
+    });
+  },
+
+  getOrderHistory(
+    params: { status?: 'all' | 'delivered' | 'cancelled' | 'rejected'; q?: string; from?: string; to?: string },
+    signal?: AbortSignal
+  ) {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set('status', params.status);
+    if (params.q) qs.set('q', params.q);
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    const suffix = qs.toString();
+    return apiRequest<{
+      success: boolean;
+      orders: Array<Record<string, unknown>>;
+    }>(`/api/orders/history${suffix ? `?${suffix}` : ''}`, { signal });
+  },
+
+  getSettings(signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      settings: {
+        pushAlerts: boolean;
+        orderSound: boolean;
+        orderVibration: boolean;
+        shiftReminders: boolean;
+        mapApp: 'google' | 'apple' | 'in_app';
+        language: 'en' | 'hi' | 'bn';
+      };
+    }>('/api/partner/settings', { signal });
+  },
+
+  updateSettings(
+    patch: Partial<{
+      pushAlerts: boolean;
+      orderSound: boolean;
+      orderVibration: boolean;
+      shiftReminders: boolean;
+      mapApp: 'google' | 'apple' | 'in_app';
+      language: 'en' | 'hi' | 'bn';
+    }>,
+    signal?: AbortSignal
+  ) {
+    return apiRequest<{
+      success: boolean;
+      settings: {
+        pushAlerts: boolean;
+        orderSound: boolean;
+        orderVibration: boolean;
+        shiftReminders: boolean;
+        mapApp: 'google' | 'apple' | 'in_app';
+        language: 'en' | 'hi' | 'bn';
+      };
+    }>('/api/partner/settings', {
+      method: 'PUT',
+      body: patch,
+      signal,
+    });
+  },
+
+  getNotifications(signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      notifications: Array<{
+        id: string;
+        title: string;
+        body: string;
+        category: 'alert' | 'shift' | 'payout' | 'kyc';
+        unread: boolean;
+        time: string;
+      }>;
+    }>('/api/partner/notifications', { signal });
+  },
+
+  markNotificationRead(id: string) {
+    return apiRequest<{ success: boolean }>(`/api/partner/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'POST',
+    });
+  },
+
+  markAllNotificationsRead() {
+    return apiRequest<{ success: boolean }>('/api/partner/notifications/read-all', {
+      method: 'POST',
+    });
+  },
+
+  registerPushToken(token: string, platform: 'web' | 'android' | 'ios' = 'web') {
+    return apiRequest<{ success: boolean }>('/api/partner/push-token', {
+      method: 'POST',
+      body: { token, platform },
+    });
+  },
+
+  getSupportTickets(signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      tickets: Array<Record<string, unknown>>;
+    }>('/api/partner/support-tickets', { signal });
+  },
+
+  createSupportTicket(payload: {
+    category: 'order' | 'payout' | 'account' | 'safety' | 'general';
+    subject: string;
+    description: string;
+    deliveryId?: string;
+  }) {
+    return apiRequest<{
+      success: boolean;
+      ticket: Record<string, unknown>;
+    }>('/api/partner/support-tickets', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
+  deleteAccount(confirmation: string, reason?: string) {
+    return apiRequest<{
+      success: boolean;
+      deactivatedAt: string;
+      message: string;
+    }>('/api/partner/me', {
+      method: 'DELETE',
+      body: { confirmation, ...(reason ? { reason } : {}) },
     });
   },
 };

@@ -78,26 +78,30 @@
 
 ---
 
-### [ ] BUG-012 (CRITICAL / AUD-002): Order workflow and shift booking swallow API errors and advance UI optimistically
-- **Root Cause:** `OrderWorkflowView.tsx` (`276-280`, `310-314`, `388-396`) and `App.tsx` (`2426-2432`) attach `.catch(() => {})` to backend mutations and unconditionally transition local state (`assigned`, `picked_up`, `earnings_updated`, shift booked).
+### [x] BUG-012 (CRITICAL / AUD-002): Order workflow and shift booking swallow API errors and advance UI optimistically *(Code Complete — Migration Required)*
+- **Root Cause:** `OrderWorkflowView.tsx` and `App.tsx` previously attached `.catch(() => {})` to backend mutations and unconditionally advanced local state (`assigned`, `picked_up`, `earnings_updated`, shift booked).
+- **Stage 6 Fix:** Modularized order routes into `src/lib/ordersRouter.ts` with `classifyAssignmentRpcError` returning `409 Conflict` (`ALREADY_ASSIGNED` / `OFFER_EXPIRED`); added atomic row-locked `rider_accept_delivery`, `rider_reject_delivery`, and `requeue_expired_delivery_offers` RPCs in `/supabase/migrations/20261223_02_stage6_assignment_concurrency.sql` plus `POST /api/orders/:id/timeout`; removed all silent `.catch(() => {})` blocks on order/shift mutations with explicit error states, `409` stale-offer clearing, and shift booking rollback/reconciliation.
 - **Permanent Guardrail:** Never advance delivery lifecycle or booking state on failed/aborted API calls. Always surface explicit error feedback, roll back or hold current state, and reconcile `409 Conflict` against authoritative backend state.
 
 ---
 
-### [ ] BUG-013 (CRITICAL / AUD-003): Customer delivery OTP exposed in rider UI and verified client-side
-- **Root Cause:** `OrderWorkflowView.tsx:1278` renders `Customer PIN: {activeJob.deliveryOtp}` directly on screen, and `handleVerifyOtpSubmit` (`322-343`) validates locally instead of calling `POST /api/orders/:id/deliver`.
+### [x] BUG-013 (CRITICAL / AUD-003): Customer delivery OTP exposed in rider UI and verified client-side *(Code Complete — Migration Required)*
+- **Root Cause:** `OrderWorkflowView.tsx` previously rendered `Customer PIN: {activeJob.deliveryOtp}` directly on screen, and `handleVerifyOtpSubmit` validated locally instead of delegating to `POST /api/orders/:id/deliver`.
+- **Stage 7 Fix:** Removed all plaintext OTP display and client-side `expectedOtp` comparison from `OrderWorkflowView.tsx`; added defensive `stripSensitiveOrderFields` on `GET /api/orders` (`delivery_otp`, `deliveryOtp`, `customer_otp`, `otp`, `otp_hash`); server-side `POST /api/orders/:id/deliver` is now the sole OTP verification authority and returns `400`/`429` with `attemptsRemaining` (UI transitions back to `verifying_otp` / locked support CTA).
 - **Permanent Guardrail:** Never return or display plaintext customer delivery OTPs to the Delivery Partner client. All OTP checks and lockout counters must execute strictly server-side.
 
 ---
 
-### [ ] BUG-014 (CRITICAL / AUD-004): Delivery proof capture fabricates filename without uploading photo
-- **Root Cause:** `handleQuickCaptureProof` (`OrderWorkflowView.tsx:369-374`) synthesizes a fake filename with no camera/file upload, and `completeDelivery` (`390`) omits `proofUrl`.
+### [x] BUG-014 (CRITICAL / AUD-004): Delivery proof capture fabricates filename without uploading photo *(Code Complete — Migration & Bucket Required)*
+- **Root Cause:** `handleQuickCaptureProof` in `OrderWorkflowView.tsx` synthesized a fake filename with no camera/file upload, and `completeDelivery` omitted proof storage keys and COD confirmation.
+- **Stage 7 Fix:** Removed `handleQuickCaptureProof` and the `Capture Quick Doorstep Proof` button; added `POST /api/orders/:id/proof-url` (with delivery ownership check, MIME/size validation, and private `delivery-proofs` signed upload URL); wired `OrderWorkflowView.tsx` to upload the real selected `File` via `PUT` before calling `/api/orders/:id/deliver` with `proofStorageKey`, `codCollected`, and `codAmount`; added mandatory COD collection checkbox for `paymentMode === 'cash'` orders and isomorphic `canCompleteDeliveryChecks`.
 - **Permanent Guardrail:** Delivery completion requiring proof must upload real binary media to private object storage via short-lived signed URLs and persist the verified object key server-side before marking delivered.
 
 ---
 
-### [ ] BUG-015 (HIGH / AUD-005): OTP lockout and GPS throttle rely on in-memory container Maps
-- **Root Cause:** `src/lib/guards.ts` stores lockout attempts and 1-per-3s location throttles inside process-local `Map`/`Set` structures, which reset on restart and diverge across horizontally scaled Cloud Run instances.
+### [x] BUG-015 (HIGH / AUD-005): OTP lockout and GPS throttle rely on in-memory container Maps *(Code Complete — Migrations Required)*
+- **Root Cause:** `src/lib/guards.ts` stored lockout attempts and 1-per-3s location throttles inside process-local `Map`/`Set` structures, which reset on restart and diverge across horizontally scaled Cloud Run instances.
+- **Stage 7 & 8 Fix:** Delivery OTP lockout is backed by `delivery_otp_attempts` + `record_delivery_otp_failure` RPC (`20261223_03_stage7_pickup_delivery_otp.sql`), and GPS rate limiting is backed by `rider_location_rate_limits` + service-role-only `check_and_record_location_ping` RPC (`20261223_04_stage8_location_contact.sql`), with in-memory fallback only if migrations are not yet applied.
 - **Permanent Guardrail:** Store security throttles, OTP attempt counters, and idempotency keys in PostgreSQL (or shared external store), never in container-local memory.
 
 ---
@@ -109,9 +113,10 @@
 
 ---
 
-### [ ] BUG-017 (HIGH / AUD-007 & AUD-011): Account deletion is client-only logout and admin/partner endpoints are missing
-- **Root Cause:** `AccountDeletePage.tsx` + `App.tsx:2343-2350` only clear local session state with no `DELETE /api/partner/me`. Refresh, logout, upload signing, arrival milestones, settings, notifications, FCM tokens, support tickets, and `/api/admin/*` RBAC routes do not exist.
-- **Permanent Guardrail:** Every destructive, approval, or preference action must execute a real authenticated backend endpoint with ownership/RBAC enforcement and audit logging.
+### [x] BUG-017 (HIGH / AUD-007 & AUD-011): Account deletion is client-only logout and admin/partner endpoints are missing *(Code Complete — Migrations Required)*
+- **Root Cause:** `AccountDeletePage.tsx` + `App.tsx:2343-2350` previously only cleared local session state with no `DELETE /api/partner/me`. Refresh, logout, upload signing, arrival milestones, settings, notifications, push tokens, support tickets, history filters, and `/api/admin/*` RBAC routes did not exist.
+- **Stage 9 & 10 Fix:** Stage 9 added `DELETE /api/partner/me` (soft-deactivate, `409` active-delivery guard, push token cleanup, `partner_audit_logs`, clear refresh cookie), `GET /api/orders/history`, `GET/PUT /api/partner/settings`, `GET /api/partner/notifications` + read/read-all, `POST /api/partner/push-token`, `GET/POST /api/partner/support-tickets`, IST earnings bucketing, and PWA assets. Stage 10 added `requireAdmin` + `requireAdminPermission` RBAC middleware, `src/lib/adminRouter.ts` (all `/api/admin/*` partner/KYC/status/fleet/assign/earnings/incentives/complaints/announcements/SLA/audit routes), and `/supabase/migrations/20261223_06_stage10_admin_rbac.sql`.
+- **Permanent Guardrail:** Every destructive, approval, or preference action must execute a real authenticated backend endpoint with ownership/RBAC enforcement and audit logging. Never trust `user_metadata` for admin privileges.
 
 ---
 
@@ -129,8 +134,8 @@
 
 ---
 
-### [ ] BUG-020 (MEDIUM / AUD-013, AUD-014 & AUD-018): Brand/geography drift, raw phone exposure, and hardcoded KYC/date strings *(Stage 3 & 4 partially resolved)*
-- **Root Cause:** `metadata.json` (`EatFit Delivery Partner`), `deliveryWorkflow.ts` & `ProfileTabView.tsx` (Bengaluru locations, `KA01AB1234`, hardcoded `'10 Aug 2026'`), `ProfileSettingsPage.tsx` (Kannada instead of Bengali), and `App.tsx` (food-delivery merchant names) conflicted with SmartRUN India Kolkata construction/electrical operations. `OrderWorkflowView.tsx` exposes raw `tel:` customer numbers; `DocumentsKycPage.tsx` fabricated verified PDF filenames.
-- **Stage 3 & 4 Status:** Completed Kolkata hub registry (`src/lib/kolkataHubs.ts`), electrical & construction SKUs, Bengali (`bn`) replacing Kannada (`kn`), `WB02` plate examples, dynamic `formatIstDateLabel()`, replaced food merchant names and meal shift tags, and removed fabricated KYC PDF/plate/IFSC defaults in `DocumentsKycPage.tsx` (now displays honest `'Not uploaded'` / `'—'` and `Account Suspended` card). **Still open:** `metadata.json` name (locked by environment rule), raw `tel:` exposure (`AUD-014`, Stage 8), and live Earnings dates (Stage 5/9).
+### [ ] BUG-020 (MEDIUM / AUD-013, AUD-014 & AUD-018): Brand/geography drift, raw phone exposure, and hardcoded KYC/date strings *(Stage 3, 4 & 8 resolved — only locked `metadata.json` name remains)*
+- **Root Cause:** `metadata.json` (`EatFit Delivery Partner`), `deliveryWorkflow.ts` & `ProfileTabView.tsx` (Bengaluru locations, `KA01AB1234`, hardcoded `'10 Aug 2026'`), `ProfileSettingsPage.tsx` (Kannada instead of Bengali), and `App.tsx` (food-delivery merchant names) conflicted with SmartRUN India Kolkata construction/electrical operations. `OrderWorkflowView.tsx` exposed raw `tel:` customer numbers; `DocumentsKycPage.tsx` fabricated verified PDF filenames.
+- **Stage 3, 4 & 8 Status:** Completed Kolkata hub registry (`src/lib/kolkataHubs.ts`), electrical & construction SKUs, Bengali (`bn`) replacing Kannada (`kn`), `WB02` plate examples, dynamic `formatIstDateLabel()`, replaced food merchant names and meal shift tags, removed fabricated KYC defaults in `DocumentsKycPage.tsx`, and replaced raw customer `tel:` links with stage-gated `GET /api/orders/:id/contact` (`MASKED_CALL_PROXY_NUMBER` relay, redacted `+91 ••••••XXXX` display) in `OrderWorkflowView.tsx`. **Remaining:** `metadata.json` name (locked by environment rule).
 - **Permanent Guardrail:** Align all copy, hubs, SKUs, and language options to SmartRUN India (Kolkata / Bengali + English + Hindi), gate customer phone access by active delivery stage (preferring masked calling), and display only backend-verified KYC metadata and dynamic `Asia/Kolkata` dates.
 

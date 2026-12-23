@@ -29,7 +29,8 @@ async function startServer() {
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
     if (origin) {
-      const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || '';
+      const rawForwardedHost = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || '';
+      const forwardedHost = rawForwardedHost.split(',')[0].trim();
       let isSameHost = false;
       try {
         isSameHost = Boolean(forwardedHost) && new URL(origin).host === forwardedHost;
@@ -43,7 +44,7 @@ async function startServer() {
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With');
+        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With, Idempotency-Key');
         res.setHeader('Access-Control-Max-Age', '600');
       } else if (req.method === 'OPTIONS') {
         res.status(403).json({ success: false, error: 'Origin not allowed' });
@@ -73,6 +74,83 @@ async function startServer() {
   };
   app.get('/health', healthHandler);
   app.get('/healthz', healthHandler);
+
+  // Readiness probe for Cloud Run startup/traffic routing (verifies required config & shallow DB reachability)
+  app.get('/readyz', async (_req: Request, res: Response) => {
+    const missingEnv: string[] = [];
+    if (!process.env.SUPABASE_URL?.trim()) missingEnv.push('SUPABASE_URL');
+    if (!process.env.SUPABASE_ANON_KEY?.trim()) missingEnv.push('SUPABASE_ANON_KEY');
+    if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) missingEnv.push('SUPABASE_SERVICE_ROLE_KEY');
+    if (!process.env.FIREBASE_SERVICE_ACCOUNT?.trim()) missingEnv.push('FIREBASE_SERVICE_ACCOUNT');
+
+    const rawSecret = (process.env.SESSION_SECRET || '').trim();
+    const sessionSecretOk = !env.isProduction || rawSecret.length >= 32;
+    if (!sessionSecretOk) missingEnv.push('SESSION_SECRET (min 32 chars)');
+
+    if (missingEnv.length > 0) {
+      res.status(503).json({
+        status: 'not_ready',
+        service: 'smartrun-partner-app',
+        checks: {
+          envConfigured: false,
+          databaseReachable: false,
+          sessionSecretValid: sessionSecretOk,
+        },
+        missingEnv,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    try {
+      const { getSupabaseAdmin } = await import('./src/lib/supabase');
+      const supabaseAdmin = getSupabaseAdmin();
+      const { error } = await supabaseAdmin
+        .from('delivery_partners')
+        .select('id', { head: true, count: 'exact' })
+        .limit(1);
+
+      if (error) {
+        logger.error('Readiness DB probe failed', { code: error.code });
+        res.status(503).json({
+          status: 'not_ready',
+          service: 'smartrun-partner-app',
+          checks: {
+            envConfigured: true,
+            databaseReachable: false,
+            sessionSecretValid: true,
+          },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      res.status(200).json({
+        status: 'ready',
+        service: 'smartrun-partner-app',
+        checks: {
+          envConfigured: true,
+          databaseReachable: true,
+          sessionSecretValid: true,
+        },
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      logger.error('Readiness probe exception', {
+        error: err instanceof Error ? err.message : 'unknown_error',
+      });
+      res.status(503).json({
+        status: 'not_ready',
+        service: 'smartrun-partner-app',
+        checks: {
+          envConfigured: true,
+          databaseReachable: false,
+          sessionSecretValid: true,
+        },
+        timestamp: new Date().toISOString(),
+      });
+    }
+  });
 
   // Mount rate-limited, Zod-validated Rider Backend API
   app.use('/api', createApiRouter());
@@ -127,8 +205,18 @@ async function startServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     const indexHtmlPath = path.join(distPath, 'index.html');
-    app.use(express.static(distPath, { maxAge: '1h' }));
+    app.use(
+      express.static(distPath, {
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(`${path.sep}sw.js`) || filePath.endsWith(`${path.sep}manifest.json`)) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(indexHtmlPath);
     });
   }

@@ -39,6 +39,7 @@ import { INITIAL_NOTIFICATIONS } from './components/profile/NotificationsPage';
 import { OrderWorkflowView } from './components/OrderWorkflowView';
 import { OnboardingFlow } from './components/OnboardingFlow';
 import { ConnectivityBanner } from './components/ConnectivityBanner';
+import { SupportTicketPanel } from './components/SupportTicketPanel';
 import { signOut } from 'firebase/auth';
 import { riderApi, ApiError, getRiderAccessToken } from './lib/apiClient';
 import { auth, formatDisplayPhone } from './lib/firebase';
@@ -2414,11 +2415,14 @@ export default function App() {
     showProfileToast('Signed out successfully');
   };
 
-  const handleConfirmDeleteAccount = () => {
+  const handleConfirmDeleteAccount = async (reason: string) => {
+    if (getRiderAccessToken()) {
+      await riderApi.deleteAccount('DELETE', reason);
+    }
     void riderApi.logoutServer();
     void signOut(auth).catch(() => {});
     resetSignedOutState();
-    showProfileToast('Account deletion submitted and signed out');
+    showProfileToast('Partner account deactivated and signed out');
   };
 
   // Earning feature states
@@ -2480,29 +2484,55 @@ export default function App() {
   const handleConfirmOrCancelSlot = () => {
     if (!slotToConfirm) return;
     const { slot, dateItem, isBooked } = slotToConfirm;
-    const currentBooked = bookedSlotsByDate[dateItem.id] || [];
+    const previousBooked = bookedSlotsByDate[dateItem.id] || [];
+    const nextBooked = isBooked
+      ? previousBooked.filter((id) => id !== slot.id)
+      : [...previousBooked, slot.id];
 
-    if (isBooked) {
-      setBookedSlotsByDate((prev) => ({
-        ...prev,
-        [dateItem.id]: currentBooked.filter((id) => id !== slot.id),
-      }));
-      setShiftToastMsg(`Cancelled ${slot.timeRange} shift for ${dateItem.dateNum} ${dateItem.monthShort}`);
-    } else {
-      setBookedSlotsByDate((prev) => ({
-        ...prev,
-        [dateItem.id]: [...currentBooked, slot.id],
-      }));
-      setShiftToastMsg(`Confirmed ${slot.timeRange} shift for ${dateItem.dateNum} ${dateItem.monthShort}!`);
-    }
+    setBookedSlotsByDate((prev) => ({
+      ...prev,
+      [dateItem.id]: nextBooked,
+    }));
+    setSlotToConfirm(null);
+
     if (getRiderAccessToken()) {
       void riderApi
         .bookShift(dateItem.id, slot.id, isBooked ? 'cancel' : 'book')
-        .catch(() => {
-          // Keep optimistic UI state when backend is in preview mode
+        .then((res) => {
+          setBookedSlotsByDate((prev) => ({
+            ...prev,
+            [dateItem.id]: res.bookedSlotIds,
+          }));
+          setShiftToastMsg(
+            isBooked
+              ? `Cancelled ${slot.timeRange} shift for ${dateItem.dateNum} ${dateItem.monthShort}`
+              : `Confirmed ${slot.timeRange} shift for ${dateItem.dateNum} ${dateItem.monthShort}!`
+          );
+        })
+        .catch((err) => {
+          setBookedSlotsByDate((prev) => ({
+            ...prev,
+            [dateItem.id]: previousBooked,
+          }));
+          setShiftToastMsg(
+            err instanceof Error
+              ? err.message
+              : 'Could not update shift booking. Please try again.'
+          );
+        })
+        .finally(() => {
+          setTimeout(() => {
+            setShiftToastMsg(null);
+          }, 3500);
         });
+      return;
     }
-    setSlotToConfirm(null);
+
+    setShiftToastMsg(
+      isBooked
+        ? `Cancelled ${slot.timeRange} shift for ${dateItem.dateNum} ${dateItem.monthShort}`
+        : `Confirmed ${slot.timeRange} shift for ${dateItem.dateNum} ${dateItem.monthShort}!`
+    );
     setTimeout(() => {
       setShiftToastMsg(null);
     }, 3500);
@@ -2535,6 +2565,24 @@ export default function App() {
         riderApi.getShifts(fromDate, toDate, controller.signal),
       ]);
       if (controller.signal.aborted) return;
+
+      // Non-blocking hydration for persistent settings & notifications
+      void riderApi
+        .getSettings(controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted && res.settings) {
+            setPartnerSettings(res.settings);
+          }
+        })
+        .catch(() => {});
+      void riderApi
+        .getNotifications(controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted && Array.isArray(res.notifications)) {
+            setNotifications(res.notifications);
+          }
+        })
+        .catch(() => {});
 
       const [dashRes, dailyRes, weekRes, monthRes, payoutRes, shiftsRes] = results;
       let failedCount = 0;
@@ -3036,18 +3084,31 @@ export default function App() {
             onOpenSupport={() => setIsSupportOpen(true)}
             profileToastMsg={profileToastMsg}
             partnerSettings={partnerSettings}
-            onUpdateSettings={(patch) =>
-              setPartnerSettings((prev) => ({ ...prev, ...patch }))
-            }
+            onUpdateSettings={(patch) => {
+              setPartnerSettings((prev) => ({ ...prev, ...patch }));
+              if (getRiderAccessToken()) {
+                void riderApi.updateSettings(patch).catch((err) => {
+                  showProfileToast(
+                    err instanceof Error ? err.message : 'Could not save setting online'
+                  );
+                });
+              }
+            }}
             notifications={notifications}
-            onMarkAllNotificationsRead={() =>
-              setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })))
-            }
-            onMarkNotificationRead={(id) =>
+            onMarkAllNotificationsRead={() => {
+              setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })));
+              if (getRiderAccessToken()) {
+                void riderApi.markAllNotificationsRead().catch(() => {});
+              }
+            }}
+            onMarkNotificationRead={(id) => {
               setNotifications((prev) =>
                 prev.map((n) => (n.id === id ? { ...n, unread: false } : n))
-              )
-            }
+              );
+              if (getRiderAccessToken()) {
+                void riderApi.markNotificationRead(id).catch(() => {});
+              }
+            }}
             dashboardKpis={liveKpis}
             weeklyOrdersCount={weeklyOrdersCountLive}
             nextPayoutLabel={nextPayoutLabelLive}
@@ -3966,6 +4027,8 @@ export default function App() {
                     Instant
                   </span>
                 </div>
+
+                <SupportTicketPanel />
               </div>
 
               <button

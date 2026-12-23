@@ -36,14 +36,25 @@ import {
   canAcceptIncomingOrder,
   createCompletedDeliveryRecord,
   validateDeliveryProofFile,
-  verifyDeliveryOtpAttempt,
   type CompletedDeliveryRecord,
   type DeliveryJob,
   type DeliveryStage,
   type PartnerAppSettings,
 } from '../lib/deliveryWorkflow';
 import { triggerOrderAlertFeedback } from '../lib/alertSound';
-import { riderApi, getRiderAccessToken } from '../lib/apiClient';
+import { ApiError, riderApi, getRiderAccessToken } from '../lib/apiClient';
+import { buildActionFailureMessage } from '../lib/orderAssignment';
+import { canCompleteDeliveryChecks } from '../lib/deliveryCompletion';
+import {
+  BrowserLocationTracker,
+  canContactCustomerAtStage,
+  estimateEtaMinutes,
+  haversineDistanceKm,
+  maskPhoneForDisplay,
+  type GeoPoint,
+  type GpsTrackingStatus,
+} from '../lib/locationTracker';
+import { filterHistoryRecords, type HistoryFilterStatus } from '../lib/stage9Helpers';
 
 interface OrderWorkflowViewProps {
   isOnline: boolean;
@@ -135,10 +146,12 @@ export function OrderWorkflowView({
   const [otpLocked, setOtpLocked] = useState<boolean>(false);
   const [otpError, setOtpError] = useState<string | null>(null);
 
-  // Delivery proof state
+  // Delivery proof & COD state
   const [proofFileName, setProofFileName] = useState<string>('');
   const [proofPreviewUrl, setProofPreviewUrl] = useState<string | null>(null);
   const [proofError, setProofError] = useState<string | null>(null);
+  const [codConfirmed, setCodConfirmed] = useState<boolean>(false);
+  const proofFileRef = useRef<File | null>(null);
 
   // Earnings updated summary record
   const [lastCompleted, setLastCompleted] = useState<CompletedDeliveryRecord | null>(null);
@@ -146,7 +159,23 @@ export function OrderWorkflowView({
   // Action busy lock & inline error banner
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const lastLocationPingRef = useRef<number>(0);
+
+  // Live GPS tracking & masked customer contact state (Stage 8)
+  const [liveCoords, setLiveCoords] = useState<GeoPoint | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<GpsTrackingStatus>('idle');
+  const [gpsMessage, setGpsMessage] = useState<string | null>(null);
+  const [gpsRetryNonce, setGpsRetryNonce] = useState<number>(0);
+  const [maskedContactNote, setMaskedContactNote] = useState<string | null>(null);
+  const [maskedProxyNumber, setMaskedProxyNumber] = useState<string | null>(null);
+  const [isLoadingContact, setIsLoadingContact] = useState<boolean>(false);
+  const trackerRef = useRef<BrowserLocationTracker | null>(null);
+
+  // Order history search/date/status filter state (Stage 9)
+  const [historySearch, setHistorySearch] = useState<string>('');
+  const [historyStatus, setHistoryStatus] = useState<HistoryFilterStatus>('all');
+  const [historyDate, setHistoryDate] = useState<string>('');
+  const [remoteHistory, setRemoteHistory] = useState<Array<CompletedDeliveryRecord & { status: string; dateKey?: string }> | null>(null);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
 
   // Sync active order badge count to parent Order tab header
   useEffect(() => {
@@ -178,6 +207,10 @@ export function OrderWorkflowView({
     setProofFileName('');
     setProofPreviewUrl(null);
     setProofError(null);
+    setCodConfirmed(false);
+    proofFileRef.current = null;
+    setMaskedContactNote(null);
+    setMaskedProxyNumber(null);
     setActionError(null);
 
     const feedback = triggerOrderAlertFeedback({
@@ -212,20 +245,33 @@ export function OrderWorkflowView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOnline, stage, queueIndex, orderCategory]);
 
-  // Alert countdown timer (auto-returns to Wait for Delivery Request on timeout)
+  // Alert countdown timer (auto-returns to Wait for Delivery Request and notifies server on timeout)
   useEffect(() => {
     if (stage !== 'alert') return;
     if (alertCountdown <= 0) {
+      const timedOutJob = activeJob;
       setStage('waiting');
       setActiveJob(null);
       setQueueIndex((prev) => prev + 1);
+      if (timedOutJob && getRiderAccessToken()) {
+        void riderApi.timeoutOffer(timedOutJob.id).catch((err) => {
+          const status = err instanceof ApiError ? err.status : null;
+          setActionError(
+            buildActionFailureMessage(
+              status,
+              err instanceof Error ? err.message : undefined,
+              'Offer timed out and returned to the queue.'
+            )
+          );
+        });
+      }
       return;
     }
     const interval = window.setInterval(() => {
       setAlertCountdown((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [stage, alertCountdown]);
+  }, [stage, alertCountdown, activeJob]);
 
   // Revoke object URL on cleanup
   useEffect(() => {
@@ -236,23 +282,159 @@ export function OrderWorkflowView({
     };
   }, [proofPreviewUrl]);
 
-  // Optional throttled location telemetry ping when signed into backend
-  const pingLocationIfAuthenticated = (coords: { lat: number; lng: number }, deliveryId: string) => {
-    if (!isOnline || !getRiderAccessToken()) return;
-    const now = Date.now();
-    if (now - lastLocationPingRef.current < 3500) return;
-    lastLocationPingRef.current = now;
+  const hasActiveAcceptedDelivery = Boolean(
+    activeJob &&
+      stage !== 'waiting' &&
+      stage !== 'alert' &&
+      stage !== 'delivered' &&
+      stage !== 'earnings_updated'
+  );
+
+  // Real GPS tracking via navigator.geolocation.watchPosition (runs while online OR carrying an active delivery even if toggled offline)
+  useEffect(() => {
+    const shouldTrack = Boolean(getRiderAccessToken()) && (isOnline || hasActiveAcceptedDelivery);
+    if (!shouldTrack) {
+      trackerRef.current?.stop();
+      trackerRef.current = null;
+      setGpsStatus('idle');
+      setGpsMessage(null);
+      return;
+    }
+
+    const tracker = new BrowserLocationTracker({
+      hasActiveDelivery: hasActiveAcceptedDelivery,
+      deliveryId: hasActiveAcceptedDelivery && activeJob ? activeJob.id : null,
+      onCoords: (coords) => {
+        setLiveCoords(coords);
+      },
+      onStatusChange: (status, message) => {
+        setGpsStatus(status);
+        setGpsMessage(message);
+      },
+      sendPing: async (ping) => {
+        await riderApi.sendLocation({
+          lat: ping.lat,
+          lng: ping.lng,
+          accuracy: ping.accuracy,
+          speed: ping.speed,
+          deliveryId: ping.deliveryId ?? null,
+        });
+      },
+    });
+    trackerRef.current = tracker;
+    tracker.start();
+
+    return () => {
+      tracker.stop();
+      if (trackerRef.current === tracker) {
+        trackerRef.current = null;
+      }
+    };
+    // Restart only when tracking eligibility or retry trigger changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOnline, hasActiveAcceptedDelivery, gpsRetryNonce]);
+
+  // Keep active deliveryId synced into running tracker without restarting watchPosition
+  useEffect(() => {
+    trackerRef.current?.updateContext(
+      hasActiveAcceptedDelivery,
+      hasActiveAcceptedDelivery && activeJob ? activeJob.id : null
+    );
+  }, [hasActiveAcceptedDelivery, activeJob]);
+
+  // Fetch filtered delivery history from backend when authenticated and viewing Delivered tab
+  useEffect(() => {
+    if (orderCategory !== 'delivered' || !getRiderAccessToken()) {
+      setRemoteHistory(null);
+      return;
+    }
+    const controller = new AbortController();
+    setHistoryLoading(true);
     void riderApi
-      .sendLocation({
-        lat: coords.lat,
-        lng: coords.lng,
-        accuracy: 10,
-        speed: 5.5,
-        deliveryId,
+      .getOrderHistory(
+        {
+          status: historyStatus,
+          q: historySearch.trim() || undefined,
+          from: historyDate || undefined,
+          to: historyDate || undefined,
+        },
+        controller.signal
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const mapped = (res.orders || []).map((row) => ({
+          id: String(row.id ?? ''),
+          orderNumber: String(row.order_number ?? row.order_id ?? row.id ?? 'SR'),
+          storeName: String(row.store_name ?? 'SmartRun Hub'),
+          storeAddress: String(row.store_address ?? ''),
+          customerName: String(row.customer_name ?? 'Customer'),
+          customerAddress: String(row.customer_address ?? row.drop_address ?? ''),
+          itemsCount: Number(row.items_count ?? 1),
+          itemsSummary: String(row.items_summary ?? 'Electrical order'),
+          orderBillAmount: Number(row.order_total ?? row.bill_amount ?? 0),
+          basePay: Number(row.base_pay ?? 0),
+          surgePay: Number(row.surge_pay ?? 0),
+          tipAmount: Number(row.tip_amount ?? 0),
+          totalPayout: Number(row.payout_amount ?? row.total_payout ?? row.base_pay ?? 0),
+          paymentMode: (row.payment_mode === 'cash' ? 'cash' : 'online') as 'cash' | 'online',
+          deliveredAt: String(row.delivered_at ?? row.updated_at ?? 'Completed'),
+          recipientName: String(row.recipient_name ?? row.customer_name ?? 'Customer'),
+          proofFileName: String(row.proof_storage_key ?? 'Verified'),
+          otpVerified: true,
+          status: String(row.status ?? 'delivered').toLowerCase(),
+          dateKey: String(row.delivered_at ?? row.updated_at ?? '').slice(0, 10) || undefined,
+        }));
+        setRemoteHistory(mapped);
       })
       .catch(() => {
-        // Non-blocking telemetry ping
+        if (!controller.signal.aborted) setRemoteHistory(null);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setHistoryLoading(false);
       });
+    return () => controller.abort();
+  }, [orderCategory, historyStatus, historySearch, historyDate]);
+
+  const handleRequestCustomerContact = async () => {
+    if (!activeJob || isLoadingContact) return;
+    if (!canContactCustomerAtStage(stage)) {
+      setMaskedContactNote('Customer contact unlocks only after order pickup.');
+      return;
+    }
+
+    setMaskedContactNote(null);
+    setMaskedProxyNumber(null);
+
+    if (!getRiderAccessToken()) {
+      setMaskedContactNote(
+        `Masked contact ${maskPhoneForDisplay(activeJob.customerPhone)} — private calling connects through dispatch proxy when signed in.`
+      );
+      return;
+    }
+
+    setIsLoadingContact(true);
+    try {
+      const res = await riderApi.getCustomerContact(activeJob.id);
+      if (res.callMode === 'masked_proxy' && res.proxyNumber) {
+        setMaskedProxyNumber(res.proxyNumber);
+        setMaskedContactNote(`Connecting via masked relay (${res.maskedPhone}).`);
+      } else {
+        setMaskedContactNote(
+          `Masked number: ${res.maskedPhone}. Direct customer numbers are hidden for privacy until masked calling is enabled.`
+        );
+      }
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : null;
+      setMaskedContactNote(
+        buildActionFailureMessage(
+          status,
+          err instanceof Error ? err.message : undefined,
+          'Could not fetch masked customer contact right now.'
+        )
+      );
+    } finally {
+      setIsLoadingContact(false);
+    }
   };
 
   const handleAcceptOrDecline = async (decision: 'accept' | 'reject') => {
@@ -274,9 +456,26 @@ export function OrderWorkflowView({
     setIsBusy(true);
     try {
       if (getRiderAccessToken()) {
-        await riderApi.respondToOrder(activeJob.id, decision).catch(() => {
-          // Graceful fallback when running against preview/demo orders
-        });
+        try {
+          await riderApi.respondToOrder(activeJob.id, decision);
+        } catch (err) {
+          const status = err instanceof ApiError ? err.status : null;
+          const msg = buildActionFailureMessage(
+            status,
+            err instanceof Error ? err.message : undefined,
+            decision === 'accept'
+              ? 'Could not accept this delivery. Please try again.'
+              : 'Could not reject this delivery. Please try again.'
+          );
+          if (status === 409) {
+            setActiveJob(null);
+            setStage('waiting');
+            setQueueIndex((prev) => prev + 1);
+            onNotify('Order Unavailable', msg, 'alert');
+          }
+          setActionError(msg);
+          return;
+        }
       }
 
       if (decision === 'reject') {
@@ -308,12 +507,73 @@ export function OrderWorkflowView({
     setIsBusy(true);
     try {
       if (getRiderAccessToken()) {
-        await riderApi.markPickedUp(activeJob.id).catch(() => {
-          // Fallback for preview demo jobs
-        });
+        try {
+          await riderApi.markPickedUp(activeJob.id);
+        } catch (err) {
+          const status = err instanceof ApiError ? err.status : null;
+          setActionError(
+            buildActionFailureMessage(
+              status,
+              err instanceof Error ? err.message : undefined,
+              'Could not confirm pickup. Please check your connection and retry.'
+            )
+          );
+          return;
+        }
       }
-      pingLocationIfAuthenticated(activeJob.storeCoords, activeJob.id);
       setStage('picked_up');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleArrivePickup = async () => {
+    if (!activeJob || isBusy) return;
+    setActionError(null);
+    setIsBusy(true);
+    try {
+      if (getRiderAccessToken()) {
+        try {
+          await riderApi.markArrivedPickup(activeJob.id);
+        } catch (err) {
+          const status = err instanceof ApiError ? err.status : null;
+          setActionError(
+            buildActionFailureMessage(
+              status,
+              err instanceof Error ? err.message : undefined,
+              'Could not mark arrival at pickup. Check your connection and retry.'
+            )
+          );
+          return;
+        }
+      }
+      setStage('arrived_pickup');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleArriveCustomer = async () => {
+    if (!activeJob || isBusy) return;
+    setActionError(null);
+    setIsBusy(true);
+    try {
+      if (getRiderAccessToken()) {
+        try {
+          await riderApi.markArrivedCustomer(activeJob.id);
+        } catch (err) {
+          const status = err instanceof ApiError ? err.status : null;
+          setActionError(
+            buildActionFailureMessage(
+              status,
+              err instanceof Error ? err.message : undefined,
+              'Could not mark arrival at customer location. Check your connection and retry.'
+            )
+          );
+          return;
+        }
+      }
+      setStage('arrived_customer');
     } finally {
       setIsBusy(false);
     }
@@ -321,23 +581,21 @@ export function OrderWorkflowView({
 
   const handleVerifyOtpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeJob) return;
+    if (!activeJob || otpLocked) return;
 
-    const result = verifyDeliveryOtpAttempt({
-      inputOtp: otpInput,
-      expectedOtp: activeJob.deliveryOtp,
-      recipientName,
-      currentAttempts: otpAttempts,
-    });
-
-    setOtpAttempts(result.nextState.attempts);
-    setOtpLocked(result.nextState.locked);
-
-    if (!result.ok) {
-      setOtpError(result.error || 'Incorrect OTP.');
+    const cleanName = recipientName.trim();
+    if (cleanName.length < 2) {
+      setOtpError('Enter the recipient name who received the delivery.');
       return;
     }
 
+    const cleanOtp = otpInput.replace(/\D/g, '');
+    if (!/^\d{4,8}$/.test(cleanOtp)) {
+      setOtpError('Enter the valid 4 to 8 digit OTP provided by the customer.');
+      return;
+    }
+
+    // OTP verification and attempt lockout are enforced server-side on /api/orders/:id/deliver
     setOtpError(null);
     setStage('uploading_proof');
   };
@@ -361,22 +619,27 @@ export function OrderWorkflowView({
       URL.revokeObjectURL(proofPreviewUrl);
     }
 
+    proofFileRef.current = file;
     setProofError(null);
     setProofFileName(validation.sanitizedName);
     setProofPreviewUrl(URL.createObjectURL(file));
   };
 
-  const handleQuickCaptureProof = () => {
-    if (!activeJob) return;
-    setProofError(null);
-    setProofFileName(`doorstep_proof_${activeJob.orderNumber.toLowerCase()}.jpg`);
-    setProofPreviewUrl(null);
-  };
-
   const handleMarkOrderDelivered = async () => {
     if (!activeJob || isBusy) return;
-    if (!proofFileName) {
-      setProofError('Upload or capture delivery proof before marking the order delivered.');
+
+    const isAuthed = Boolean(getRiderAccessToken());
+    const realFile = proofFileRef.current;
+    const gate = canCompleteDeliveryChecks({
+      otpInput,
+      recipientName,
+      hasRealProofFile: Boolean(proofFileName && (!isAuthed || realFile)),
+      paymentMode: activeJob.paymentMode,
+      codConfirmed,
+    });
+
+    if (!gate.allowed) {
+      setProofError(gate.reason);
       return;
     }
 
@@ -385,23 +648,101 @@ export function OrderWorkflowView({
     setIsBusy(true);
 
     try {
-      if (getRiderAccessToken()) {
-        await riderApi
-          .completeDelivery(activeJob.id, otpInput.replace(/\D/g, ''), {
-            recipientName: recipientName.trim() || activeJob.customerName,
-          })
-          .catch(() => {
-            // Fallback for demo preview jobs
+      const cleanOtp = otpInput.replace(/\D/g, '');
+      const cleanRecipient = recipientName.trim() || activeJob.customerName;
+
+      if (isAuthed) {
+        if (!realFile) {
+          setProofError('Attach a real delivery proof photo before completing delivery.');
+          return;
+        }
+        const mimeType = realFile.type as 'image/jpeg' | 'image/png' | 'image/webp';
+        let uploadedStorageKey: string;
+
+        try {
+          const signed = await riderApi.getDeliveryProofUploadUrl(activeJob.id, {
+            mimeType,
+            fileSizeBytes: realFile.size,
           });
+          const uploadRes = await fetch(signed.uploadUrl, {
+            method: 'PUT',
+            headers: { 'Content-Type': mimeType },
+            body: realFile,
+          });
+          if (!uploadRes.ok) {
+            throw new Error('Could not upload delivery proof photo to secure storage. Please retry.');
+          }
+          uploadedStorageKey = signed.storageKey;
+        } catch (err) {
+          const status = err instanceof ApiError ? err.status : null;
+          setProofError(
+            buildActionFailureMessage(
+              status,
+              err instanceof Error ? err.message : undefined,
+              'Could not upload delivery proof photo. Check your connection and retry.'
+            )
+          );
+          return;
+        }
+
+        try {
+          await riderApi.completeDelivery(activeJob.id, cleanOtp, {
+            proofStorageKey: uploadedStorageKey,
+            recipientName: cleanRecipient,
+            codCollected: activeJob.paymentMode === 'cash',
+            codAmount: activeJob.paymentMode === 'cash' ? activeJob.orderBillAmount : undefined,
+          });
+        } catch (err) {
+          const status = err instanceof ApiError ? err.status : null;
+          const payload = err instanceof ApiError && err.payload && typeof err.payload === 'object'
+            ? (err.payload as { attemptsRemaining?: number })
+            : null;
+          const msg = buildActionFailureMessage(
+            status,
+            err instanceof Error ? err.message : undefined,
+            'Could not complete delivery. Verify OTP and connection, then retry.'
+          );
+
+          if (status === 429) {
+            setOtpAttempts(MAX_DELIVERY_OTP_ATTEMPTS);
+            setOtpLocked(true);
+            setOtpError(msg);
+            setStage('verifying_otp');
+            return;
+          }
+
+          if (status === 400 && (typeof payload?.attemptsRemaining === 'number' || /otp/i.test(msg))) {
+            const remaining =
+              typeof payload?.attemptsRemaining === 'number'
+                ? payload.attemptsRemaining
+                : Math.max(0, MAX_DELIVERY_OTP_ATTEMPTS - otpAttempts - 1);
+            setOtpAttempts(Math.max(0, MAX_DELIVERY_OTP_ATTEMPTS - remaining));
+            if (remaining <= 0) {
+              setOtpLocked(true);
+            }
+            setOtpError(
+              typeof payload?.attemptsRemaining === 'number'
+                ? `${msg} (${remaining} attempt${remaining === 1 ? '' : 's'} left)`
+                : msg
+            );
+            setStage('verifying_otp');
+            return;
+          }
+
+          setProofError(msg);
+          return;
+        }
       }
 
       const completed = createCompletedDeliveryRecord({
         job: activeJob,
-        recipientName: recipientName.trim() || activeJob.customerName,
+        recipientName: cleanRecipient,
         proofFileName,
         deliveredAtLabel: formatCurrentTimeLabel(),
       });
 
+      proofFileRef.current = null;
+      setCodConfirmed(false);
       setLastCompleted(completed);
       onOrderDelivered(completed);
       setStage('earnings_updated');
@@ -412,6 +753,8 @@ export function OrderWorkflowView({
   };
 
   const handleReturnToWaiting = () => {
+    proofFileRef.current = null;
+    setCodConfirmed(false);
     setActiveJob(null);
     setLastCompleted(null);
     setStage('waiting');
@@ -421,7 +764,19 @@ export function OrderWorkflowView({
   // TAB 2: DELIVERED (Delivery History / Order History)
   // =========================================================================
   if (orderCategory === 'delivered') {
-    const totalDeliveredEarnings = completedDeliveries.reduce(
+    const sourceRecords =
+      remoteHistory !== null
+        ? remoteHistory
+        : completedDeliveries.map((item) => ({ ...item, status: 'delivered' as string, dateKey: undefined }));
+    const filteredRecords =
+      remoteHistory !== null
+        ? sourceRecords
+        : filterHistoryRecords(sourceRecords, {
+            status: historyStatus,
+            query: historySearch,
+            date: historyDate,
+          });
+    const totalDeliveredEarnings = filteredRecords.reduce(
       (sum, item) => sum + item.totalPayout,
       0
     );
@@ -435,8 +790,8 @@ export function OrderWorkflowView({
               Delivery History
             </p>
             <p className="text-lg font-extrabold text-slate-900 mt-0.5">
-              {completedDeliveries.length}{' '}
-              {completedDeliveries.length === 1 ? 'Order Delivered' : 'Orders Delivered'}
+              {filteredRecords.length}{' '}
+              {filteredRecords.length === 1 ? 'Order' : 'Orders'}
             </p>
           </div>
           <button
@@ -452,17 +807,76 @@ export function OrderWorkflowView({
           </button>
         </div>
 
-        {completedDeliveries.length === 0 ? (
+        {/* Search, Date & Status Filter Bar */}
+        <div className="bg-white rounded-2xl border border-slate-200/90 p-3 space-y-2.5 shadow-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="search"
+              aria-label="Search delivery history"
+              value={historySearch}
+              onChange={(e) => setHistorySearch(e.target.value)}
+              placeholder="Search order #, hub, or area..."
+              className="w-full min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-900 focus:outline-none focus:border-emerald-500 focus:bg-white"
+            />
+            <input
+              type="date"
+              aria-label="Filter history by date"
+              value={historyDate}
+              onChange={(e) => setHistoryDate(e.target.value)}
+              className="w-full min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-900 focus:outline-none focus:border-emerald-500 focus:bg-white"
+            />
+          </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            {(['all', 'delivered', 'cancelled', 'rejected'] as HistoryFilterStatus[]).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setHistoryStatus(st)}
+                className={`min-h-[32px] px-3 rounded-lg text-[11px] font-semibold capitalize shrink-0 transition cursor-pointer ${
+                  historyStatus === st
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {st}
+              </button>
+            ))}
+            {(historySearch || historyDate || historyStatus !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHistorySearch('');
+                  setHistoryDate('');
+                  setHistoryStatus('all');
+                }}
+                className="min-h-[32px] px-2.5 text-[11px] font-semibold text-emerald-700 hover:underline shrink-0 cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+
+        {historyLoading ? (
+          <div className="bg-white rounded-2xl border border-slate-200/90 p-8 text-center space-y-2 shadow-xs">
+            <Loader2 className="w-6 h-6 text-slate-400 animate-spin mx-auto" />
+            <p className="text-xs text-slate-500">Loading delivery history...</p>
+          </div>
+        ) : filteredRecords.length === 0 ? (
           <div className="bg-white rounded-2xl border border-slate-200/90 p-8 text-center space-y-2 shadow-xs">
             <History className="w-8 h-8 text-slate-400 mx-auto" />
-            <h2 className="text-sm font-bold text-slate-900">No delivered orders yet</h2>
+            <h2 className="text-sm font-bold text-slate-900">
+              {completedDeliveries.length === 0 && remoteHistory === null
+                ? 'No delivered orders yet'
+                : 'No matching orders found'}
+            </h2>
             <p className="text-xs text-slate-500 max-w-xs mx-auto">
               Completed deliveries will appear here along with OTP verification, proof photo status, and earnings credited.
             </p>
           </div>
         ) : (
           <div className="space-y-3">
-            {completedDeliveries.map((record) => (
+            {filteredRecords.map((record) => (
               <article
                 key={record.id}
                 className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-3 shadow-xs"
@@ -846,7 +1260,6 @@ export function OrderWorkflowView({
             <button
               type="button"
               onClick={() => {
-                pingLocationIfAuthenticated(activeJob.storeCoords, activeJob.id);
                 setStage('navigating_pickup');
               }}
               className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer shadow-xs"
@@ -876,14 +1289,37 @@ export function OrderWorkflowView({
                 </h2>
                 <p className="text-xs text-slate-600 mt-1">{activeJob.storeAddress}</p>
               </div>
-              <span className="text-xs font-mono font-bold text-slate-700 shrink-0">
-                {activeJob.pickupEtaMins} min
+              <span className="text-xs font-mono font-bold text-slate-700 shrink-0 text-right">
+                {liveCoords
+                  ? `${estimateEtaMinutes(haversineDistanceKm(liveCoords, activeJob.storeCoords))} min`
+                  : `${activeJob.pickupEtaMins} min`}
+                {liveCoords && (
+                  <span className="block text-[10px] font-normal text-slate-500">
+                    {haversineDistanceKm(liveCoords, activeJob.storeCoords).toFixed(1)} km
+                  </span>
+                )}
               </span>
             </div>
 
+            {gpsMessage && (gpsStatus === 'denied' || gpsStatus === 'unavailable' || gpsStatus === 'timeout' || gpsStatus === 'error') && (
+              <div role="status" className="flex items-start justify-between gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>{gpsMessage}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGpsRetryNonce((n) => n + 1)}
+                  className="text-xs font-bold text-amber-900 underline shrink-0 cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2.5">
               <a
-                href={buildNavigationMapUrl(activeJob.storeCoords, settings.mapApp)}
+                href={buildNavigationMapUrl(activeJob.storeCoords, settings.mapApp, liveCoords)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-900 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
@@ -907,15 +1343,20 @@ export function OrderWorkflowView({
               </a>
             </div>
 
+            {actionError && (
+              <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <span>{actionError}</span>
+              </div>
+            )}
+
             <button
               type="button"
-              onClick={() => {
-                pingLocationIfAuthenticated(activeJob.storeCoords, activeJob.id);
-                setStage('arrived_pickup');
-              }}
-              className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer shadow-xs"
+              disabled={isBusy}
+              onClick={() => void handleArrivePickup()}
+              className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer shadow-xs"
             >
-              <MapPin className="w-4 h-4" />
+              {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <MapPin className="w-4 h-4" />}
               <span>Arrive at Pickup Location</span>
             </button>
           </motion.section>
@@ -1110,7 +1551,6 @@ export function OrderWorkflowView({
             <button
               type="button"
               onClick={() => {
-                pingLocationIfAuthenticated(activeJob.customerCoords, activeJob.id);
                 setStage('navigating_customer');
               }}
               className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer shadow-xs"
@@ -1140,14 +1580,37 @@ export function OrderWorkflowView({
                 </h2>
                 <p className="text-xs text-slate-600 mt-1">{activeJob.customerAddress}</p>
               </div>
-              <span className="text-xs font-mono font-bold text-slate-700 shrink-0">
-                {activeJob.dropEtaMins} min
+              <span className="text-xs font-mono font-bold text-slate-700 shrink-0 text-right">
+                {liveCoords
+                  ? `${estimateEtaMinutes(haversineDistanceKm(liveCoords, activeJob.customerCoords))} min`
+                  : `${activeJob.dropEtaMins} min`}
+                {liveCoords && (
+                  <span className="block text-[10px] font-normal text-slate-500">
+                    {haversineDistanceKm(liveCoords, activeJob.customerCoords).toFixed(1)} km
+                  </span>
+                )}
               </span>
             </div>
 
+            {gpsMessage && (gpsStatus === 'denied' || gpsStatus === 'unavailable' || gpsStatus === 'timeout' || gpsStatus === 'error') && (
+              <div role="status" className="flex items-start justify-between gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>{gpsMessage}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGpsRetryNonce((n) => n + 1)}
+                  className="text-xs font-bold text-amber-900 underline shrink-0 cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2.5">
               <a
-                href={buildNavigationMapUrl(activeJob.customerCoords, settings.mapApp)}
+                href={buildNavigationMapUrl(activeJob.customerCoords, settings.mapApp, liveCoords)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-900 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
@@ -1162,24 +1625,52 @@ export function OrderWorkflowView({
                 </span>
                 <ExternalLink className="w-3 h-3 text-slate-400" />
               </a>
-              <a
-                href={`tel:${activeJob.customerPhone.replace(/\s+/g, '')}`}
-                className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
-              >
-                <Phone className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Call Customer</span>
-              </a>
+              {maskedProxyNumber ? (
+                <a
+                  href={`tel:${maskedProxyNumber}`}
+                  className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                >
+                  <Phone className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Dial Proxy</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isLoadingContact}
+                  onClick={() => void handleRequestCustomerContact()}
+                  className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+                >
+                  {isLoadingContact ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                  ) : (
+                    <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                  )}
+                  <span>Masked Call</span>
+                </button>
+              )}
             </div>
+
+            {maskedContactNote && (
+              <div role="status" className="flex items-start gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 font-medium">
+                <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                <span>{maskedContactNote}</span>
+              </div>
+            )}
+
+            {actionError && (
+              <div role="alert" className="flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <span>{actionError}</span>
+              </div>
+            )}
 
             <button
               type="button"
-              onClick={() => {
-                pingLocationIfAuthenticated(activeJob.customerCoords, activeJob.id);
-                setStage('arrived_customer');
-              }}
-              className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer shadow-xs"
+              disabled={isBusy}
+              onClick={() => void handleArriveCustomer()}
+              className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer shadow-xs"
             >
-              <MapPin className="w-4 h-4" />
+              {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <MapPin className="w-4 h-4" />}
               <span>Arrive at Customer Location</span>
             </button>
           </motion.section>
@@ -1274,8 +1765,8 @@ export function OrderWorkflowView({
                   <label htmlFor="delivery-otp-input" className="block text-xs font-semibold text-slate-700">
                     Customer Delivery OTP
                   </label>
-                  <span className="text-[11px] font-mono text-slate-500">
-                    Customer PIN: {activeJob.deliveryOtp}
+                  <span className="text-[11px] font-medium text-slate-500">
+                    Ask customer at handover
                   </span>
                 </div>
                 <input
@@ -1390,15 +1881,34 @@ export function OrderWorkflowView({
               </div>
             )}
 
-            {!proofFileName && (
-              <button
-                type="button"
-                onClick={handleQuickCaptureProof}
-                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
+            {activeJob.paymentMode === 'cash' && (
+              <label
+                htmlFor="cod-collection-confirm"
+                className={`flex items-start gap-3 p-3.5 rounded-2xl border transition cursor-pointer select-none ${
+                  codConfirmed
+                    ? 'border-emerald-500 bg-emerald-50/50'
+                    : 'border-amber-300 bg-amber-50/60'
+                }`}
               >
-                <Camera className="w-4 h-4 text-emerald-600" />
-                <span>Capture Quick Doorstep Proof</span>
-              </button>
+                <input
+                  id="cod-collection-confirm"
+                  type="checkbox"
+                  checked={codConfirmed}
+                  onChange={(e) => {
+                    setCodConfirmed(e.target.checked);
+                    if (proofError) setProofError(null);
+                  }}
+                  className="mt-0.5 h-4 w-4 accent-emerald-600 rounded cursor-pointer shrink-0"
+                />
+                <div className="text-xs leading-relaxed">
+                  <p className="font-bold text-slate-900">
+                    I have collected ₹{activeJob.orderBillAmount.toLocaleString('en-IN')} cash (COD) from the customer
+                  </p>
+                  <p className="text-slate-600 mt-0.5">
+                    Required before completing a cash-on-delivery handover.
+                  </p>
+                </div>
+              </label>
             )}
 
             {proofError && (
@@ -1411,7 +1921,7 @@ export function OrderWorkflowView({
             {/* Green Primary CTA matching Flowchart's "Mark Order Delivered" green node */}
             <button
               type="button"
-              disabled={!proofFileName || isBusy}
+              disabled={!proofFileName || isBusy || (activeJob.paymentMode === 'cash' && !codConfirmed)}
               onClick={() => void handleMarkOrderDelivered()}
               className="w-full min-h-[50px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:cursor-not-allowed shadow-xs"
             >

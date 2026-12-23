@@ -8,16 +8,12 @@ import { verifyFirebaseIdToken } from './firebaseAdmin';
 import { createSupabaseAnonClient, getSupabaseAdmin } from './supabase';
 import { requireRider } from './authMiddleware';
 import {
-  acceptOrderBodySchema,
-  deliverOrderBodySchema,
   earningsQuerySchema,
   formatZodError,
   kycUploadUrlBodySchema,
   locationBodySchema,
   loginBodySchema,
   normalizePhoneVariants,
-  orderIdParamSchema,
-  orderStatusBodySchema,
   partnerRegisterBodySchema,
   partnerStatusBodySchema,
   shiftBookBodySchema,
@@ -37,7 +33,11 @@ import {
   resolvePartnerAccountStatus,
 } from './partnerSecurity';
 import { getIstDayStartUtcIso } from './dashboardHydration';
-import { locationThrottleGuard, MAX_WRONG_OTP_ATTEMPTS, otpAttemptGuard } from './guards';
+import { createOrdersRouter } from './ordersRouter';
+import { createPartnerLifecycleRouter } from './partnerLifecycleRouter';
+import { createAdminRouter } from './adminRouter';
+import { getIstBucketInfo } from './stage9Helpers';
+import { locationThrottleGuard } from './guards';
 import type {
   DeliveryPartnerRow,
   RiderEarningRow,
@@ -130,52 +130,7 @@ function getBucketInfo(
   isoTimestamp: string,
   range: 'daily' | 'week' | 'month'
 ): { key: string; title: string } {
-  const dt = new Date(isoTimestamp);
-  if (Number.isNaN(dt.getTime())) {
-    return { key: 'unknown', title: 'Unknown Period' };
-  }
-
-  const monthsShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const monthsFull = [
-    'JANUARY',
-    'FEBRUARY',
-    'MARCH',
-    'APRIL',
-    'MAY',
-    'JUNE',
-    'JULY',
-    'AUGUST',
-    'SEPTEMBER',
-    'OCTOBER',
-    'NOVEMBER',
-    'DECEMBER',
-  ];
-  const daysShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-  if (range === 'daily') {
-    const key = formatIsoDate(dt);
-    const dayName = daysShort[dt.getUTCDay()];
-    const dayNum = String(dt.getUTCDate()).padStart(2, '0');
-    const mon = monthsShort[dt.getUTCMonth()];
-    return { key, title: `${dayName}, ${dayNum} ${mon}` };
-  }
-
-  if (range === 'week') {
-    // Monday-based week start
-    const day = dt.getUTCDay();
-    const diffToMonday = day === 0 ? -6 : 1 - day;
-    const weekStart = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() + diffToMonday));
-    const weekEnd = new Date(Date.UTC(weekStart.getUTCFullYear(), weekStart.getUTCMonth(), weekStart.getUTCDate() + 6));
-    const key = formatIsoDate(weekStart);
-    const startLabel = `${String(weekStart.getUTCDate()).padStart(2, '0')} ${monthsShort[weekStart.getUTCMonth()]}`;
-    const endLabel = `${String(weekEnd.getUTCDate()).padStart(2, '0')} ${monthsShort[weekEnd.getUTCMonth()]}`;
-    return { key, title: `${startLabel}-${endLabel}` };
-  }
-
-  const year = dt.getUTCFullYear();
-  const monthIdx = dt.getUTCMonth();
-  const key = `${year}-${String(monthIdx + 1).padStart(2, '0')}`;
-  return { key, title: `${monthsFull[monthIdx]} ${year}` };
+  return getIstBucketInfo(isoTimestamp, range);
 }
 
 /**
@@ -1289,314 +1244,12 @@ export function createApiRouter(): Router {
   });
 
   // =========================================================================
-  // 4. RIDER ORDERS: GET /api/orders
-  // Calls RPC rider_my_deliveries AS THE RIDER (user-scoped JWT client)
+  // 4–6. RIDER ORDERS, ATOMIC ACCEPT (409), TIMEOUT, PICKUP & DELIVER
+  // Modularized into src/lib/ordersRouter.ts
   // =========================================================================
-  router.get('/orders', requireRider, async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const supabaseUser = req.supabaseUser!;
-      const { data, error } = await supabaseUser.rpc('rider_my_deliveries');
-
-      if (error) {
-        logger.error('RPC rider_my_deliveries failed', {
-          partnerId: req.rider!.id,
-          code: error.code,
-        });
-        res.status(502).json({
-          success: false,
-          error: 'Failed to fetch assigned deliveries',
-        });
-        return;
-      }
-
-      res.status(200).json({
-        success: true,
-        orders: Array.isArray(data) ? data : [],
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // =========================================================================
-  // 4B. ACCEPT OR REJECT ORDER ALERT: POST /api/orders/:id/accept
-  // Body: { action: 'accept' | 'reject' }
-  // =========================================================================
-  router.post('/orders/:id/accept', requireRider, async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const paramParsed = orderIdParamSchema.safeParse(req.params);
-      if (!paramParsed.success) {
-        res.status(400).json({
-          success: false,
-          error: 'Invalid order id',
-          details: formatZodError(paramParsed.error),
-        });
-        return;
-      }
-
-      const bodyParsed = acceptOrderBodySchema.safeParse(req.body);
-      if (!bodyParsed.success) {
-        res.status(400).json({
-          success: false,
-          error: 'Invalid action payload. Expected "accept" or "reject".',
-          details: formatZodError(bodyParsed.error),
-        });
-        return;
-      }
-
-      const rider = req.rider!;
-      const { action } = bodyParsed.data;
-      const deliveryId = paramParsed.data.id;
-
-      if (action === 'accept' && (!rider.is_online || rider.kyc_status !== 'verified')) {
-        res.status(403).json({
-          success: false,
-          error: 'You must be verified and online to accept deliveries',
-        });
-        return;
-      }
-
-      const supabaseUser = req.supabaseUser!;
-      const rpcName = action === 'accept' ? 'rider_accept_delivery' : 'rider_reject_delivery';
-      const { data, error } = await callRpcWithParamFallback(
-        supabaseUser,
-        rpcName,
-        { p_delivery_id: deliveryId },
-        { delivery_id: deliveryId }
-      );
-
-      if (error) {
-        const lowerMsg = (error.message || '').toLowerCase();
-        const statusCode =
-          lowerMsg.includes('not found') || lowerMsg.includes('unavailable')
-            ? 404
-            : lowerMsg.includes('forbidden') || lowerMsg.includes('unauthorized')
-              ? 403
-              : 400;
-        logger.warn(`RPC ${rpcName} rejected`, {
-          partnerId: rider.id,
-          deliveryId,
-          code: error.code,
-        });
-        res.status(statusCode).json({
-          success: false,
-          error: error.message || `Could not ${action} delivery`,
-        });
-        return;
-      }
-
-      res.status(200).json({
-        success: true,
-        orderId: deliveryId,
-        status: action === 'accept' ? 'assigned' : 'rejected',
-        updatedAt: new Date().toISOString(),
-        data: data ?? null,
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // =========================================================================
-  // 5. MARK PICKED UP: PATCH /api/orders/:id/status
-  // Body: { status: 'picked_up' } -> RPC rider_mark_picked_up as the rider
-  // =========================================================================
-  router.patch('/orders/:id/status', requireRider, async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const paramParsed = orderIdParamSchema.safeParse(req.params);
-      if (!paramParsed.success) {
-        res.status(400).json({
-          success: false,
-          error: 'Invalid order id',
-          details: formatZodError(paramParsed.error),
-        });
-        return;
-      }
-
-      const bodyParsed = orderStatusBodySchema.safeParse(req.body);
-      if (!bodyParsed.success) {
-        res.status(400).json({
-          success: false,
-          error: 'Invalid status payload. Only status "picked_up" is allowed on this endpoint.',
-          details: formatZodError(bodyParsed.error),
-        });
-        return;
-      }
-
-      const deliveryId = paramParsed.data.id;
-      const supabaseUser = req.supabaseUser!;
-
-      const { data, error } = await callRpcWithParamFallback(
-        supabaseUser,
-        'rider_mark_picked_up',
-        { p_delivery_id: deliveryId },
-        { delivery_id: deliveryId }
-      );
-
-      if (error) {
-        const lowerMsg = (error.message || '').toLowerCase();
-        const statusCode =
-          lowerMsg.includes('not found') || lowerMsg.includes('not assigned')
-            ? 404
-            : lowerMsg.includes('forbidden') || lowerMsg.includes('unauthorized')
-              ? 403
-              : 400;
-        logger.warn('RPC rider_mark_picked_up rejected', {
-          partnerId: req.rider!.id,
-          deliveryId,
-          code: error.code,
-        });
-        res.status(statusCode).json({
-          success: false,
-          error: error.message || 'Could not mark order as picked up',
-        });
-        return;
-      }
-
-      res.status(200).json({
-        success: true,
-        orderId: deliveryId,
-        status: 'picked_up',
-        updatedAt: new Date().toISOString(),
-        data: data ?? null,
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // =========================================================================
-  // 6. COMPLETE DELIVERY WITH OTP: POST /api/orders/:id/deliver
-  // Body: { otp } -> RPC rider_complete_delivery as the rider
-  // Enforces max 5 wrong OTP tries per delivery with in-flight concurrency lock
-  // =========================================================================
-  router.post('/orders/:id/deliver', requireRider, async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const paramParsed = orderIdParamSchema.safeParse(req.params);
-      if (!paramParsed.success) {
-        res.status(400).json({
-          success: false,
-          error: 'Invalid order id',
-          details: formatZodError(paramParsed.error),
-        });
-        return;
-      }
-
-      const bodyParsed = deliverOrderBodySchema.safeParse(req.body);
-      if (!bodyParsed.success) {
-        res.status(400).json({
-          success: false,
-          error: 'Invalid OTP payload',
-          details: formatZodError(bodyParsed.error),
-        });
-        return;
-      }
-
-      const riderId = req.rider!.id;
-      const deliveryId = paramParsed.data.id;
-      const { otp, proofUrl, recipientName } = bodyParsed.data;
-
-      const lockState = otpAttemptGuard.isLocked(riderId, deliveryId);
-      if (lockState.locked) {
-        res.status(429).json({
-          success: false,
-          error: `Maximum ${MAX_WRONG_OTP_ATTEMPTS} wrong OTP attempts reached for this delivery. Contact support.`,
-          attemptsRemaining: 0,
-        });
-        return;
-      }
-
-      if (!otpAttemptGuard.acquireInFlight(riderId, deliveryId)) {
-        res.status(409).json({
-          success: false,
-          error: 'OTP verification already in progress for this delivery',
-        });
-        return;
-      }
-
-      try {
-        const supabaseUser = req.supabaseUser!;
-        const primaryParams: Record<string, unknown> = {
-          p_delivery_id: deliveryId,
-          p_otp: otp,
-        };
-        if (proofUrl) primaryParams.p_proof_url = proofUrl;
-        if (recipientName) primaryParams.p_recipient_name = recipientName;
-
-        const { data, error } = await callRpcWithParamFallback(
-          supabaseUser,
-          'rider_complete_delivery',
-          primaryParams,
-          { delivery_id: deliveryId, otp }
-        );
-
-        const rpcReturnedFailure =
-          data === false ||
-          (data && typeof data === 'object' && 'success' in data && (data as { success?: boolean }).success === false);
-
-        if (error || rpcReturnedFailure) {
-          const failureMsg =
-            error?.message ||
-            (data && typeof data === 'object' && 'error' in data ? String((data as { error?: unknown }).error) : '') ||
-            'Invalid OTP';
-
-          if (rpcReturnedFailure || isWrongOtpError(failureMsg)) {
-            const failResult = otpAttemptGuard.recordFailure(riderId, deliveryId);
-            logger.warn('Failed delivery OTP attempt', {
-              partnerId: riderId,
-              deliveryId,
-              attempts: failResult.attempts,
-              locked: failResult.locked,
-            });
-
-            if (failResult.locked) {
-              res.status(429).json({
-                success: false,
-                error: `Maximum ${MAX_WRONG_OTP_ATTEMPTS} wrong OTP attempts reached for this delivery. Contact support.`,
-                attemptsRemaining: 0,
-              });
-              return;
-            }
-
-            res.status(400).json({
-              success: false,
-              error: 'Incorrect delivery OTP',
-              attemptsRemaining: failResult.remaining,
-            });
-            return;
-          }
-
-          const lowerMsg = failureMsg.toLowerCase();
-          const statusCode =
-            lowerMsg.includes('not found') || lowerMsg.includes('not assigned')
-              ? 404
-              : lowerMsg.includes('forbidden')
-                ? 403
-                : 400;
-
-          res.status(statusCode).json({
-            success: false,
-            error: failureMsg,
-          });
-          return;
-        }
-
-        otpAttemptGuard.clear(riderId, deliveryId);
-
-        res.status(200).json({
-          success: true,
-          orderId: deliveryId,
-          status: 'delivered',
-          updatedAt: new Date().toISOString(),
-          data: data ?? null,
-        });
-      } finally {
-        otpAttemptGuard.releaseInFlight(riderId, deliveryId);
-      }
-    } catch (err) {
-      next(err);
-    }
-  });
+  router.use('/admin', createAdminRouter());
+  router.use(createPartnerLifecycleRouter());
+  router.use(createOrdersRouter());
 
   // =========================================================================
   // 7. LOCATION TELEMETRY: POST /api/location
@@ -1608,14 +1261,6 @@ export function createApiRouter(): Router {
     try {
       const rider = req.rider!;
 
-      if (!rider.is_online) {
-        res.status(403).json({
-          success: false,
-          error: 'Rider must be online to send location updates',
-        });
-        return;
-      }
-
       const parsed = locationBodySchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({
@@ -1626,7 +1271,56 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const throttle = locationThrottleGuard.tryConsume(rider.id);
+      const { lat, lng, accuracy, speed, deliveryId } = parsed.data;
+      const supabaseAdmin = getSupabaseAdmin();
+
+      // Offline partners may ONLY ping location when carrying an active assigned delivery
+      if (!rider.is_online) {
+        if (!deliveryId) {
+          res.status(403).json({
+            success: false,
+            error: 'Rider must be online (or have an active delivery) to send location updates',
+          });
+          return;
+        }
+        const activeStatuses = ['assigned', 'arrived_pickup', 'picked_up', 'arrived_customer', 'in_transit', 'out_for_delivery'];
+        const { data: activeRow, error: activeErr } = await supabaseAdmin
+          .from('deliveries')
+          .select('id,status')
+          .eq('id', deliveryId)
+          .eq('delivery_partner_id', rider.id)
+          .maybeSingle();
+
+        const rowStatus = activeRow ? String((activeRow as { status?: string }).status ?? '').toLowerCase() : '';
+        if (activeErr || !activeRow || !activeStatuses.includes(rowStatus)) {
+          res.status(403).json({
+            success: false,
+            error: 'Offline location pings are only accepted for your active assigned delivery',
+          });
+          return;
+        }
+      }
+
+      // DB-backed rate limit (horizontal-safe across Cloud Run instances); fallback to memory only if migration missing
+      let throttle: { allowed: boolean; retryAfterMs: number };
+      const { data: dbThrottle, error: dbThrottleErr } = await supabaseAdmin.rpc(
+        'check_and_record_location_ping',
+        {
+          p_partner_id: rider.id,
+          p_min_interval_seconds: 3.0,
+        }
+      );
+
+      if (!dbThrottleErr && dbThrottle && typeof dbThrottle === 'object') {
+        const resObj = dbThrottle as { allowed?: boolean; retryAfterMs?: number };
+        throttle = {
+          allowed: Boolean(resObj.allowed),
+          retryAfterMs: Number(resObj.retryAfterMs ?? 0),
+        };
+      } else {
+        throttle = locationThrottleGuard.tryConsume(rider.id);
+      }
+
       if (!throttle.allowed) {
         const retrySeconds = Math.max(1, Math.ceil(throttle.retryAfterMs / 1000));
         res.setHeader('Retry-After', String(retrySeconds));
@@ -1638,9 +1332,7 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const { lat, lng, accuracy, speed, deliveryId } = parsed.data;
       const nowIso = new Date().toISOString();
-      const supabaseAdmin = getSupabaseAdmin();
 
       // 1. Insert into rider_location_history
       let historyInsert = await supabaseAdmin.from('rider_location_history').insert({

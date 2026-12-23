@@ -5,6 +5,7 @@ import {
   type PartnerAppSettings,
 } from '../../lib/deliveryWorkflow';
 import { PARTNER_LANGUAGE_OPTIONS } from '../../lib/kolkataHubs';
+import { PWAInstallButton } from '../PWAInstallButton';
 
 interface ProfileSettingsPageProps {
   settings?: PartnerAppSettings;
@@ -209,6 +210,36 @@ export function ProfileSettingsPage({
             ))}
           </select>
         </div>
+      </div>
+
+      {/* Install App & Browser Push Permission */}
+      <div className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold text-slate-900">Device Alerts & App Install</p>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Enable browser push notifications or add SmartRun Rider to your home screen.
+            </p>
+          </div>
+          {typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'granted' && (
+            <button
+              type="button"
+              onClick={() => {
+                void Notification.requestPermission().then((perm) => {
+                  setSavedNote(
+                    perm === 'granted'
+                      ? 'Browser notifications enabled'
+                      : 'Notification permission not granted'
+                  );
+                });
+              }}
+              className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-semibold shrink-0 cursor-pointer"
+            >
+              Allow Push
+            </button>
+          )}
+        </div>
+        <PWAInstallButton />
       </div>
 
       {savedNote && (

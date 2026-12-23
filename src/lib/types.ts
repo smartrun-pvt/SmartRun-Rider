@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import type { AdminRole } from './adminRbac';
 
 export type KycStatus = 'pending' | 'submitted' | 'verified' | 'rejected' | string;
 export type PartnerAccountStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
@@ -104,10 +105,17 @@ export interface RiderShiftRow {
   updated_at?: string | null;
 }
 
+export interface AuthenticatedAdmin {
+  userId: string;
+  email: string | null;
+  role: AdminRole;
+}
+
 declare global {
   namespace Express {
     interface Request {
       rider?: DeliveryPartnerRow;
+      admin?: AuthenticatedAdmin;
       accessToken?: string;
       supabaseUser?: SupabaseClient;
     }

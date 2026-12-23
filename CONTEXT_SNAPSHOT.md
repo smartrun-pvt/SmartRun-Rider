@@ -1,38 +1,45 @@
 # CONTEXT_SNAPSHOT.md — Multi-AI Handoff Brain
-*Last Updated: Stage 5 Complete — Default Offline, Live Dashboard Hydration & Connectivity Banner*
+*Last Updated: Stage 12 Complete (12/12) — Cloud Run Production Readiness, `/readyz` Probe, Hardened Dockerfile & Launch Runbook*
 
 ## 1. Tech Stack
 - **Frontend:** React 19.0.1, TypeScript 7.0, Vite 8.3, Tailwind CSS 4.3, Motion 12.23, Lucide Icons, Google Fonts (`Baloo 2` + `Plus Jakarta Sans` + `JetBrains Mono`)
 - **Backend:** Node.js 22, Express 4.21, tsx, `@supabase/supabase-js`, `firebase-admin`, `zod`, `express-rate-limit`
-- **Deployment Target:** Google Cloud Run (Multi-stage `Dockerfile`, Port 3000 dev / 8080 prod, Host `0.0.0.0`, Stateless)
+- **Deployment Target:** Google Cloud Run (`asia-south1`, multi-stage `Dockerfile`, Port 3000 dev / 8080 prod, Host `0.0.0.0`, Stateless, non-root `USER node`)
 
 ## 2. Directory Tree
 ```
 /
-├── Dockerfile / .dockerignore / .env.example / bun.lock
-├── supabase/migrations/20261223_01_stage4_auth_kyc_payouts.sql # Additive schema + RLS + RPC
+├── Dockerfile / .dockerignore / .env.example / bun.lock / walkthrough.md
+├── public/ (manifest.json, sw.js, icon.svg, pwa-192/512/maskable PNGs, apple-touch-icon.png)
+├── supabase/migrations/
+│   ├── 20261223_01_stage4_auth_kyc_payouts.sql       # Auth/KYC/encrypted payouts + RPC
+│   ├── 20261223_02_stage6_assignment_concurrency.sql # Row-locked accept + timeout + requeue
+│   ├── 20261223_03_stage7_pickup_delivery_otp.sql    # Arrivals, proof key, COD, status history, DB OTP lockout
+│   ├── 20261223_04_stage8_location_contact.sql       # DB GPS rate limit RPC + history indexes
+│   ├── 20261223_05_stage9_settings_notifications_tickets.sql # Settings, notifications, push tokens, tickets, audit logs
+│   └── 20261223_06_stage10_admin_rbac.sql            # admin_users RBAC, announcements & ops indexes
 ├── CODEBASE_AUDIT.md / DELIVERY_PARTNER_REQUIREMENTS.md / DELIVERY_PARTNER_ARCHITECTURE.md
 ├── API_GAP_ANALYSIS.md / DATABASE_CHANGE_PLAN.md / IMPLEMENTATION_ROADMAP.md
 ├── BUG_LOG.md / DO_NOT_TOUCH.md / API_CONTRACTS.md / ARCHITECTURE_FLOW.md
 ├── SECURITY_AND_HACK_LOG.md / CHAOS_TESTS.md / CLOUD_RUN_DEPLOY.md / security_spec.md
-├── server.ts                   # Express API + /health + Vite dev middleware
-├── firestore.rules / firebase-blueprint.json / firebase-applet-config.json
+├── server.ts                   # Express API + /healthz + /readyz + proxy-safe CORS + no-cache SW/manifest
 ├── src/
-│   ├── App.tsx                 # Locked Phase 1 UI shell (default Offline + live API hydration)
-│   ├── components/
-│   │   ├── ConnectivityBanner.tsx # Offline connectivity & data-sync retry banner
-│   │   ├── LoginPage.tsx       # Yellow/White split Phone OTP Login (bypass removed)
-│   │   ├── OnboardingFlow.tsx  # Shown once per sessionStorage unless ?autostart=1
-│   │   ├── PartnerRegistrationPage.tsx # 6-step onboarding + signed KYC upload + Bank/UPI payout
-│   │   ├── OrderWorkflowView.tsx # Delivery lifecycle UI (open AUD-002/003/004 fixes)
-│   │   └── profile/            # ProfileTabView + 9 sub-pages (live ProfileEarningPage & honest fallbacks)
-│   └── lib/                    # routes, apiClient, authMiddleware, partnerSecurity, dashboardHydration (+29/29 tests)
+│   ├── App.tsx                 # Locked Phase 1 UI shell (settings/notifications hydration, support tickets, real delete)
+│   ├── hooks/usePWAInstall.ts  # Chromium install prompt + iOS Safari detection
+│   ├── components/             # ConnectivityBanner, PWAInstallButton, SupportTicketPanel, OrderWorkflowView, profile/*
+│   └── lib/                    # routes, ordersRouter, partnerLifecycleRouter, adminRouter, adminRbac (+74/74 tests)
 ```
 
 ## 3. UI & Backend Status
-- **[LOCKED] Phase 1 UI (`DO_NOT_TOUCH.md`):** Preserved intact; verified visually at `390x844` with zero overflow.
-- **[DONE] Stage 1–5:** Audit/architecture docs, Kolkata hubs/SKUs/Bengali (`bn`), `HttpOnly` refresh cookie (`/api/auth/refresh`, `/api/auth/logout`), CSRF checks, fail-fast `SESSION_SECRET`, `find_auth_user_id_by_phone_or_email` RPC, `POST /api/partner/documents/upload-url`, encrypted payouts with rollback, `suspended` enforcement, **default `isOnline = false`**, `GET /api/partner/dashboard` (IST KPIs + masked payout account), live earnings/payouts/shifts hydration, `ConnectivityBanner`, zero signed-in mock leakage. 29/29 unit tests, `compile_applet`, `tsc --noEmit`, `curl`, and mobile Playwright checks passed.
-- **[OPEN — CRITICAL/HIGH]:** `.catch(() => {})` swallows order/shift API errors (`AUD-002`); OTP exposed client-side (`AUD-003`); fake proof capture (`AUD-004`); in-memory guards (`AUD-005`); missing `DELETE /api/partner/me` & admin RBAC routes (`AUD-007`,`AUD-011`); raw `tel:` exposure (`AUD-014`).
+- **[LOCKED] Phase 1 UI (`DO_NOT_TOUCH.md`):** Preserved intact; `390x844` Playwright check confirmed zero overflow.
+- **[COMPLETE] Stages 1–12:** Full audit & architecture, Kolkata hubs/SKUs/Bengali (`bn`), `HttpOnly` refresh cookies + CSRF, fail-fast `SESSION_SECRET`, signed KYC uploads + encrypted payouts, `suspended` status enforcement, default `isOnline = false`, live dashboard hydration, row-locked accept (`409`), arrival/proof/server OTP/COD, adaptive GPS + DB throttle + masked call relay, IST earnings, history filters, persistent settings/notifications, PWA assets, support tickets, real `DELETE /api/partner/me`, full `/api/admin/*` RBAC APIs + audit logs, proxy-safe CORS + `no-cache` SW/manifest, `/readyz` readiness probe, hardened `Dockerfile` (`HEALTHCHECK`, `*.test.ts` stripped, `USER node`), and full `CLOUD_RUN_DEPLOY.md` runbook.
+- **Verification:** 74/74 tests, `compile_applet`, `tsc --noEmit`, `eslint firestore.rules`, `bun audit` (0 vulnerabilities), and live `curl` checks (`/healthz` `200`, `/readyz` `503` without secrets, protected routes `401`).
 
-## 4. Immediate Next Step
-Await approval to begin **Stage 6 (Assignment, Concurrency `409`, Request Timeout & Remove `.catch(() => {})` Silent Swallowing)**. External prerequisite for live flows: configure Supabase env vars + `FIREBASE_SERVICE_ACCOUNT` + `SESSION_SECRET` (>=32 chars), apply `supabase/migrations/20261223_01_stage4_auth_kyc_payouts.sql`, and create private bucket `partner-kyc-docs`.
+## 4. Production Launch Steps (External Ops)
+1. Apply all 6 migrations in `/supabase/migrations/` (staging -> prod) and create private buckets `partner-kyc-docs` & `delivery-proofs`.
+2. Seed operators in `public.admin_users`, configure Google Secret Manager secrets (`SUPABASE_*`, `SESSION_SECRET`, `FIREBASE_SERVICE_ACCOUNT`, optional `MASKED_CALL_PROXY_NUMBER`), and add Cloud Run domain to Firebase Authorized Domains.
+3. Review/harden `firestore.rules`, deploy via `CLOUD_RUN_DEPLOY.md`, and run the post-deploy smoke-test checklist.
+
+
+
+

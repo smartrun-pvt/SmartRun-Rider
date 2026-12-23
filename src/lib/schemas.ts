@@ -208,6 +208,11 @@ export const partnerRegisterBodySchema = z
     }
   });
 
+export const deliveryProofUrlBodySchema = z.object({
+  mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp']),
+  fileSizeBytes: z.number().int().min(1).max(5 * 1024 * 1024),
+});
+
 export const deliverOrderBodySchema = z.object({
   otp: z
     .string()
@@ -226,7 +231,15 @@ export const deliverOrderBodySchema = z.object({
       }
     }, 'Delivery proof URL must be a valid HTTPS link')
     .optional(),
+  proofStorageKey: z
+    .string()
+    .trim()
+    .max(220)
+    .regex(/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/[a-f0-9-]+\.(jpg|png|webp)$/, 'Invalid proof storage key')
+    .optional(),
   recipientName: z.string().trim().min(1).max(100).optional(),
+  codCollected: z.boolean().optional(),
+  codAmount: z.number().finite().min(0).max(500000).optional(),
 });
 
 export const locationBodySchema = z.object({

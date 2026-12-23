@@ -407,14 +407,26 @@ export function validateDeliveryProofFile(file: {
  */
 export function buildNavigationMapUrl(
   coords: { lat: number; lng: number },
-  mapApp: PartnerAppSettings['mapApp']
+  mapApp: PartnerAppSettings['mapApp'],
+  originCoords?: { lat: number; lng: number } | null
 ): string {
   const lat = Number(coords.lat.toFixed(6));
   const lng = Number(coords.lng.toFixed(6));
+  const hasOrigin =
+    originCoords &&
+    Number.isFinite(originCoords.lat) &&
+    Number.isFinite(originCoords.lng) &&
+    Math.abs(originCoords.lat) <= 90 &&
+    Math.abs(originCoords.lng) <= 180;
+  const oLat = hasOrigin ? Number(originCoords.lat.toFixed(6)) : null;
+  const oLng = hasOrigin ? Number(originCoords.lng.toFixed(6)) : null;
+
   if (mapApp === 'apple') {
-    return `https://maps.apple.com/?daddr=${lat},${lng}&dirflg=d`;
+    const saddr = oLat !== null && oLng !== null ? `saddr=${oLat},${oLng}&` : '';
+    return `https://maps.apple.com/?${saddr}daddr=${lat},${lng}&dirflg=d`;
   }
-  return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=driving`;
+  const origin = oLat !== null && oLng !== null ? `&origin=${oLat},${oLng}` : '';
+  return `https://www.google.com/maps/dir/?api=1${origin}&destination=${lat},${lng}&travelmode=driving`;
 }
 
 /**

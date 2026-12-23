@@ -82,3 +82,22 @@
   2. `verifyDeliveryOtpAttempt` mirrors backend `otpAttemptGuard` with a hard 5-attempt lockout and mandatory non-empty recipient name before advancing to proof upload.
   3. `validateDeliveryProofFile` restricts delivery proof uploads to `image/jpeg`, `image/png`, and `image/webp` up to `5 MB` and strips unsafe filename characters before storing or rendering metadata; all authenticated mutations still route through server-enforced `riderApi` endpoints with KYC and ownership verification.
 
+---
+
+## 2. Stage 11 Full Security Audit & 20-Scenario Verification
+
+### VULN-011: Multi-Hop Proxy `X-Forwarded-Host` Parsing & Stale Service Worker Caching in Production *(Fixed)*
+- **Attack Vector:** Behind multi-hop Cloud Run / CDN proxies, `x-forwarded-host` can arrive as a comma-separated list (`primary.host, internal.local`), breaking exact origin matching; separately, caching `sw.js` or `manifest.json` with a 1-hour `maxAge` delays browser adoption of security-patched Service Workers.
+- **Defense Implemented (`server.ts`):**
+  1. Normalized `x-forwarded-host` by extracting the first comma-delimited host entry before comparing against `new URL(origin).host`.
+  2. Added `Idempotency-Key` to `Access-Control-Allow-Headers` on origin-verified requests while keeping untrusted `OPTIONS` requests rejected with `403`.
+  3. Set `Cache-Control: no-cache` on `sw.js`, `manifest.json`, and SPA HTML fallback responses in production static serving.
+
+### Audit Verification Summary (Stage 11)
+- **Automated Tests:** 74/74 passing across 11 suites including `src/lib/stage11QaScenarios.test.ts` (all 20 QA scenarios + 12 Dirty Dozen Firestore rules invariants).
+- **Firestore Security Rules ESLint:** `npx eslint firestore.rules` passed with 0 errors/warnings.
+- **Dependency Audit:** `bun audit` checked 506 packages — **0 vulnerabilities found**.
+- **Static Sink Scan:** 0 high-risk XSS, command injection, wildcard CORS, hardcoded credential, or `localStorage` token sinks found in `src/` or `server.ts`.
+- **Note on External Firestore Rules:** Review and harden `firestore.rules` in the Firebase Console before broad public rollout, and run the live `@firebase/rules-unit-testing` emulator suite once the Firebase Emulator CLI is available in CI.
+
+

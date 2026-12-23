@@ -5,7 +5,7 @@ interface AccountDeletePageProps {
   isLoggedIn: boolean;
   riderName: string;
   riderPhone: string;
-  onConfirmDelete: () => void;
+  onConfirmDelete: (reason: string) => Promise<void> | void;
   onCancel: () => void;
 }
 
@@ -26,17 +26,24 @@ export function AccountDeletePage({
   const [selectedReason, setSelectedReason] = useState<string>(DELETE_REASONS[0]);
   const [confirmText, setConfirmText] = useState<string>('');
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const canDelete = isLoggedIn && confirmText.trim().toUpperCase() === 'DELETE' && !isDeleting;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canDelete) return;
+    setDeleteError(null);
     setIsDeleting(true);
-    window.setTimeout(() => {
-      onConfirmDelete();
+    try {
+      await onConfirmDelete(selectedReason);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error ? err.message : 'Could not delete account. Please try again.'
+      );
+    } finally {
       setIsDeleting(false);
-    }, 250);
+    }
   };
 
   return (
@@ -101,6 +108,12 @@ export function AccountDeletePage({
                 className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-sm font-mono text-slate-900 focus:outline-none focus:border-red-500"
               />
             </div>
+
+            {deleteError && (
+              <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                {deleteError}
+              </div>
+            )}
 
             <div className="space-y-2.5 pt-2">
               <button

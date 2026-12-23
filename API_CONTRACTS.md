@@ -14,6 +14,9 @@
   "uptime": 124.5
 }
 ```
+- **Readiness Endpoint:** `GET /readyz`
+- **Response `200 OK`:** `{ "status": "ready", "service": "smartrun-partner-app", "checks": { "envConfigured": true, "databaseReachable": true, "sessionSecretValid": true }, "timestamp": "..." }`
+- **Response `503 Service Unavailable`:** `{ "status": "not_ready", "service": "smartrun-partner-app", "checks": { ... }, "missingEnv": ["..."], "timestamp": "..." }` (never exposes secret values).
 
 ---
 
@@ -113,7 +116,8 @@
 
 ### `GET /api/orders`
 - Calls RPC `rider_my_deliveries` using rider's Bearer JWT (`auth.uid()`).
-- **Response `200 OK`:** `{ "success": true, "orders": [] }`
+- Defensively strips plaintext OTP fields (`delivery_otp`, `deliveryOtp`, `customer_otp`, `otp`, `otp_hash`) before returning orders.
+- **Response `200 OK`:** `{ "success": true, "serverTime": "...", "orders": [] }`
 
 ### `PATCH /api/orders/:id/status`
 - **Request Body (Zod):** `{ "status": "picked_up" }`
@@ -159,8 +163,8 @@
 }
 ```
 - **Guards:**
-  - `403` if rider is offline (`is_online === false`).
-  - `429` (+ `Retry-After`) if called more than once per 3 seconds per rider.
+  - `403` if rider is offline **unless** `deliveryId` belongs to the rider in an active delivery status (`assigned`, `arrived_pickup`, `picked_up`, `in_transit`, `out_for_delivery`, `arrived_customer`).
+  - `429` (+ `Retry-After`) if called more than once per 3 seconds per rider (DB-backed via `check_and_record_location_ping` RPC across Cloud Run instances; memory fallback only when migration is not applied).
   - Ownership check enforced on `deliveries` update (`delivery_partner_id = rider.id`).
 - **Response `200 OK`:**
 ```json
@@ -319,8 +323,112 @@
 
 ### `POST /api/orders/:id/accept` (`requireRider`)
 - **Request Body (Zod):** `{ "action": "accept" | "reject" }`
-- Requires `kyc_status === 'verified'` and `is_online === true` when `action === 'accept'`.
+- Requires `account_status === 'approved'` and `is_online === true` when `action === 'accept'`.
+- Calls row-locked `rider_accept_delivery` (`SELECT ... FOR UPDATE`) or `rider_reject_delivery`.
 - **Response `200 OK`:** `{ "success": true, "orderId": "...", "status": "assigned" | "rejected", "updatedAt": "..." }`
+- **Conflict `409 Conflict`:** `{ "success": false, "code": "ALREADY_ASSIGNED" | "OFFER_EXPIRED", "error": "..." }`
 
-### `POST /api/orders/:id/deliver` (`requireRider`, Optional Delivery Proof)
-- Accepts optional `proofUrl` (strictly `https://` URL, non-localhost) and optional `recipientName` alongside required `otp`.
+### `POST /api/orders/:id/timeout` (`requireRider`)
+- Notifies the backend that an incoming offer countdown reached `0` so expired offers requeue cleanly back to `'pending'` for reassignment.
+- **Response `200 OK`:** `{ "success": true, "orderId": "...", "status": "pending", "reassigned": true, "updatedAt": "..." }`
+- **Conflict `409 Conflict`:** Offer already accepted/closed by another state change.
+
+### `POST /api/orders/:id/arrived-pickup` (`requireRider`)
+- Calls `rider_mark_arrived_pickup` RPC to record `arrived_pickup_at` and transition delivery status.
+- **Response `200 OK`:** `{ "success": true, "orderId": "...", "status": "arrived_pickup", "updatedAt": "...", "data": null }`
+
+### `POST /api/orders/:id/arrived-customer` (`requireRider`)
+- Calls `rider_mark_arrived_customer` RPC to record `arrived_customer_at` and transition delivery status.
+- **Response `200 OK`:** `{ "success": true, "orderId": "...", "status": "arrived_customer", "updatedAt": "...", "data": null }`
+
+### `POST /api/orders/:id/proof-url` (`requireRider`)
+- Validates delivery ownership (returns `403` if assigned to another partner), MIME type (`image/jpeg`, `image/png`, `image/webp`), and size (max 5 MB).
+- Mints short-lived signed upload URL to private `delivery-proofs` bucket scoped to `<partnerId>/<deliveryId>/<uuid>.<ext>`.
+- **Request Body (Zod):** `{ "mimeType": "image/jpeg" | "image/png" | "image/webp", "fileSizeBytes": 123456 }`
+- **Response `200 OK`:** `{ "success": true, "bucket": "delivery-proofs", "storageKey": "...", "uploadUrl": "...", "token": "...", "expiresIn": 300 }`
+- **Errors:** `400` invalid metadata, `403` unassigned delivery, `503` storage bucket unavailable.
+
+### `POST /api/orders/:id/deliver` (`requireRider`, Server-Side OTP + Proof + COD)
+- **Request Body (Zod):** `{ "otp": "4821", "proofStorageKey": "<optional scoped key>", "proofUrl": "<optional https url>", "recipientName": "<optional>", "codCollected": true, "codAmount": 1200 }`
+- Validates `proofStorageKey` path confinement to `(riderId, deliveryId)` (no traversal).
+- Checks DB-backed lockout in `delivery_otp_attempts` (`429` once 5 wrong attempts reached; records failures via service-role-only `record_delivery_otp_failure` RPC).
+- On success: persists `proof_storage_key`, `cod_collected`, `cod_collected_amount`, appends `delivery_status_history` row, and clears attempt counter.
+- **Errors:** `400` wrong OTP (`attemptsRemaining`) or invalid proof key, `409` verification already in progress, `429` max wrong attempts reached.
+
+### `GET /api/orders/:id/contact` (`requireRider`, Stage-Gated Masked Contact)
+- Verifies delivery ownership (`403`/`404`) and restricts access strictly to active post-pickup delivery stages (`picked_up`, `in_transit`, `out_for_delivery`, `arrived_customer`).
+- Never returns the customer's raw phone number. Returns masked display string and optional `MASKED_CALL_PROXY_NUMBER` relay.
+- **Response `200 OK`:**
+```json
+{
+  "success": true,
+  "orderId": "del_101",
+  "customerName": "Customer Name",
+  "maskedPhone": "+91 ••••••2190",
+  "callMode": "masked_proxy",
+  "proxyNumber": "+913300000000"
+}
+```
+- **Errors:** `403` unassigned delivery or disallowed stage, `404` delivery not found, `503` contact service unavailable.
+
+---
+
+## 9. History, Settings, Notifications, Push Tokens, Support Tickets & Account Deletion *(Stage 9)*
+*All endpoints below require `Authorization: Bearer <supabase-access-token>` (`requireRider`) and scope strictly to `req.rider!.id`.*
+
+### `GET /api/earnings?range=daily|week|month` *(IST Update)*
+- Buckets (`daily`, Monday–Sunday `week`, `month`) are now calculated strictly in **`Asia/Kolkata` (IST)** via `getIstBucketInfo`.
+
+### `GET /api/orders/history?status=all|delivered|cancelled|rejected&q=<search>&from=YYYY-MM-DD&to=YYYY-MM-DD`
+- Returns rider-owned historical orders with sensitive fields (`delivery_otp`, `customer_phone`, etc.) stripped and filtered by status, IST date range, and free-text query.
+- **Response `200 OK`:** `{ "success": true, "filters": { "status": "all", "q": "", "from": null, "to": null }, "orders": [], "count": 0 }`
+
+### `GET /api/partner/settings` & `PUT /api/partner/settings`
+- Persists partner preferences (`pushAlerts`, `orderSound`, `orderVibration`, `shiftReminders`, `mapApp`: `'google'|'apple'|'in_app'`, `language`: `'en'|'hi'|'bn'`) in `partner_settings`.
+- **Response `200 OK`:** `{ "success": true, "settings": { ... }, "persisted": true }`
+
+### `GET /api/partner/notifications`
+- Lists recent rider notifications with computed relative timestamps.
+- **Response `200 OK`:** `{ "success": true, "notifications": [], "unreadCount": 0 }`
+
+### `POST /api/partner/notifications/:id/read` & `POST /api/partner/notifications/read-all`
+- Marks one or all rider notifications as read (`:id` validated as UUID).
+- **Response `200 OK`:** `{ "success": true, "updated": true }`
+
+### `POST /api/partner/push-token`
+- Registers a device push token (`token`: 20–1024 chars, `platform`: `'web'|'android'|'ios'`) in `partner_push_tokens`.
+- **Response `200 OK`:** `{ "success": true, "platform": "web", "registeredAt": "..." }`
+
+### `GET /api/partner/support-tickets` & `POST /api/partner/support-tickets`
+- Lists or creates support tickets (`category`: `'order'|'payout'|'account'|'safety'|'general'`, optional `deliveryId`, `subject` 3–120 chars, `description` 8–1500 chars) in `partner_support_tickets`.
+- **Response `201 Created` (`POST`):** `{ "success": true, "ticket": { "id": "...", "category": "order", "subject": "...", "description": "...", "status": "open", "created_at": "..." } }`
+
+### `DELETE /api/partner/me`
+- **Request Body (Zod):** `{ "confirmation": "DELETE", "reason": "<optional max 240 chars>" }`
+- **Active-Delivery Guard (`409 Conflict`):** Blocks deletion (`ACTIVE_DELIVERY_EXISTS`) if the partner has any delivery in `assigned`, `arrived_pickup`, `picked_up`, `in_transit`, `out_for_delivery`, or `arrived_customer`.
+- Soft-deactivates (`is_active = false`, `is_online = false`, `account_status = 'suspended'`, `deleted_at`, `deletion_reason`), removes `partner_push_tokens`, inserts `partner_audit_logs` (`partner_self_delete`), and clears the `smartrun_refresh` cookie (`Max-Age=0`).
+- **Response `200 OK`:** `{ "success": true, "deactivatedAt": "...", "message": "Your partner account has been deactivated and signed out." }`
+
+---
+
+## 10. Admin & Operations RBAC Endpoints *(Stage 10)*
+*All endpoints under `/api/admin/*` require `Authorization: Bearer <supabase-access-token>` verified by `requireAdmin` (role resolved strictly from active `public.admin_users` row or server-controlled JWT `app_metadata.role`; never `user_metadata`) plus least-privilege `requireAdminPermission`. Riders receive `403 Forbidden`.*
+
+| Method & Path | Permission | Purpose |
+| :--- | :--- | :--- |
+| `GET /api/admin/partners?status=&online=&hub=&q=&limit=` | `partners:read` | List partners with sensitive fields masked & normalized `account_status`. |
+| `GET /api/admin/partners/:id` | `partners:read` | Detailed view with masked payout summary & 5-min signed KYC doc URLs. |
+| `PATCH /api/admin/partners/:id/kyc` | `partners:kyc` | Approve/reject KYC (`reason` required on reject) + notification + audit log. |
+| `PATCH /api/admin/partners/:id/status` | `partners:status` | Activate/suspend partner (`reason` required on suspend; forces offline) + audit log. |
+| `GET /api/admin/fleet/live` | `fleet:read` | Live coords of online or actively delivering partners + active order ref. |
+| `GET /api/admin/deliveries/active` | `deliveries:read` | Active/pending deliveries with 60-min SLA countdown, stuck-pickup & OTP lockout flags. |
+| `POST /api/admin/orders/:id/assign` | `orders:assign` | Assign/reassign order to approved, active, online partner (`409` if ineligible/closed). |
+| `GET /api/admin/partners/:id/earnings` | `earnings:read` | Partner earnings ledger & component totals. |
+| `POST /api/admin/incentives` | `incentives:write` | Issue incentive/adjustment (`finance_admin`/`super_admin`) + notification + audit log. |
+| `GET /api/admin/complaints?status=&limit=` | `complaints:read` | List partner support tickets/complaints. |
+| `PATCH /api/admin/complaints/:id` | `complaints:write` | Update ticket status (`open\|in_progress\|resolved\|closed`) + notification + audit log. |
+| `POST /api/admin/announcements` | `announcements:write` | Broadcast announcement globally or by Kolkata `hubZone` + persist history + audit log. |
+| `GET /api/admin/analytics/sla?days=7` | `analytics:read` | 60-min SLA compliance %, acceptance rate, avg pickup/drop times & hub breakdown. |
+| `GET /api/admin/audit-logs?partnerId=&action=&limit=` | `audit:read` | Read append-only `partner_audit_logs` records. |
+
+

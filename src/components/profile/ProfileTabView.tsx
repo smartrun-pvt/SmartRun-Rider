@@ -88,7 +88,7 @@ interface ProfileTabViewProps {
   onOpenLogin: () => void;
   onOpenRegister: () => void;
   onConfirmSignOut: () => void;
-  onConfirmDeleteAccount: () => void;
+  onConfirmDeleteAccount: (reason: string) => Promise<void> | void;
   onOpenFullEarnings: () => void;
   onOpenSupport: () => void;
   profileToastMsg: string | null;
