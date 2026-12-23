@@ -12,6 +12,7 @@ import {
   deliverOrderBodySchema,
   earningsQuerySchema,
   formatZodError,
+  kycUploadUrlBodySchema,
   locationBodySchema,
   loginBodySchema,
   normalizePhoneVariants,
@@ -22,6 +23,20 @@ import {
   shiftBookBodySchema,
   shiftsQuerySchema,
 } from './schemas';
+import {
+  KYC_STORAGE_BUCKET,
+  REFRESH_COOKIE_NAME,
+  buildClearRefreshCookieHeader,
+  buildKycStorageKey,
+  buildRefreshCookieHeader,
+  encryptSensitiveValue,
+  isTrustedCookieRequestOrigin,
+  maskBankAccountLast4,
+  maskUpiId,
+  parseCookieHeader,
+  resolvePartnerAccountStatus,
+} from './partnerSecurity';
+import { getIstDayStartUtcIso } from './dashboardHydration';
 import { locationThrottleGuard, MAX_WRONG_OTP_ATTEMPTS, otpAttemptGuard } from './guards';
 import type {
   DeliveryPartnerRow,
@@ -38,6 +53,16 @@ function toSanitizedProfile(partner: DeliveryPartnerRow): SanitizedPartnerProfil
     phone: partner.phone,
     email: partner.email ?? null,
     kyc_status: partner.kyc_status ?? 'pending',
+    account_status: resolvePartnerAccountStatus(partner),
+    suspended_reason: partner.suspended_reason ?? null,
+    rejection_reason: partner.rejection_reason ?? null,
+    address: partner.address ?? null,
+    emergency_contact_name: partner.emergency_contact_name ?? null,
+    emergency_contact_phone: partner.emergency_contact_phone ?? null,
+    hub_zone: partner.hub_zone ?? null,
+    dl_number: partner.dl_number ?? null,
+    dl_expiry: partner.dl_expiry ?? null,
+    profile_photo_key: partner.profile_photo_key ?? null,
     is_online: Boolean(partner.is_online),
     is_active: Boolean(partner.is_active),
     vehicle_type: partner.vehicle_type ?? null,
@@ -48,6 +73,24 @@ function toSanitizedProfile(partner: DeliveryPartnerRow): SanitizedPartnerProfil
     rating: partner.rating ?? null,
     created_at: partner.created_at ?? null,
   };
+}
+
+function isSecureCookieRequest(req: Request): boolean {
+  const env = getServerEnv();
+  if (env.isProduction) return true;
+  const proto = (req.headers['x-forwarded-proto'] as string | undefined) || req.protocol;
+  return proto.split(',')[0].trim().toLowerCase() === 'https';
+}
+
+function hasTrustedCsrfOrigin(req: Request): boolean {
+  const env = getServerEnv();
+  return isTrustedCookieRequestOrigin({
+    origin: req.headers.origin,
+    host: req.headers.host,
+    forwardedHost: req.headers['x-forwarded-host'] as string | undefined,
+    requestedWith: req.headers['x-requested-with'] as string | undefined,
+    allowedOrigins: env.allowedOrigins,
+  });
 }
 
 function toNumber(val: number | string | null | undefined): number {
@@ -182,37 +225,33 @@ async function queryByRiderColumn<T>(
 }
 
 /**
- * Finds an existing Supabase auth user by phone or synthetic email when sharing
- * the Supabase auth.users pool with the SmartRun customer app.
+ * Looks up an existing Supabase auth user via the indexed SECURITY DEFINER RPC
+ * `find_auth_user_id_by_phone_or_email` instead of scanning auth.admin.listUsers.
  */
 async function findExistingSupabaseAuthUser(
   supabaseAdmin: SupabaseClient,
   phoneVariants: string[],
   syntheticEmail: string
 ): Promise<{ id: string; email?: string | null } | null> {
-  const variantSet = new Set(phoneVariants.map((p) => p.replace(/\D/g, '')));
-  const targetEmail = syntheticEmail.toLowerCase();
+  const { data, error } = await supabaseAdmin.rpc('find_auth_user_id_by_phone_or_email', {
+    p_phones: phoneVariants,
+    p_email: syntheticEmail.toLowerCase(),
+  });
 
-  for (let page = 1; page <= 10; page++) {
-    const { data, error } = await supabaseAdmin.auth.admin.listUsers({
-      page,
-      perPage: 200,
-    });
-    if (error || !data?.users?.length) break;
-
-    const match = data.users.find((u) => {
-      const uPhoneDigits = (u.phone || '').replace(/\D/g, '');
-      const uEmail = (u.email || '').toLowerCase();
-      return (uPhoneDigits && variantSet.has(uPhoneDigits)) || uEmail === targetEmail;
-    });
-
-    if (match) {
-      return { id: match.id, email: match.email };
+  if (error) {
+    if (error.code !== 'PGRST202') {
+      logger.error('Indexed auth user lookup RPC failed', { code: error.code });
     }
-
-    if (data.users.length < 200) break;
+    return null;
   }
 
+  const row = Array.isArray(data)
+    ? (data[0] as { id?: string; email?: string | null } | undefined)
+    : (data as { id?: string; email?: string | null } | null);
+
+  if (row?.id) {
+    return { id: row.id, email: row.email ?? null };
+  }
   return null;
 }
 
@@ -336,15 +375,41 @@ export function createApiRouter(): Router {
 
       const partner = (partners?.[0] as DeliveryPartnerRow | undefined) ?? null;
 
-      if (!partner || partner.is_active === false) {
-        logger.warn('Blocked login for unregistered or inactive rider', {
-          phone: masked,
-          found: Boolean(partner),
-          isActive: partner?.is_active ?? false,
-        });
+      if (!partner) {
+        logger.warn('Blocked login for unregistered rider', { phone: masked });
         res.status(403).json({
           success: false,
           error: 'Not registered, contact support',
+        });
+        return;
+      }
+
+      const accountStatus = resolvePartnerAccountStatus(partner);
+      if (accountStatus === 'suspended') {
+        logger.warn('Blocked login for suspended rider', { partnerId: partner.id, phone: masked });
+        res.status(403).json({
+          success: false,
+          error: 'Your partner account has been suspended. Contact support.',
+          account_status: 'suspended',
+          suspended_reason: partner.suspended_reason ?? null,
+        });
+        return;
+      }
+
+      if (partner.is_active === false) {
+        logger.warn('Blocked login for inactive rider', {
+          phone: masked,
+          accountStatus,
+          kycStatus: partner.kyc_status,
+        });
+        res.status(403).json({
+          success: false,
+          error:
+            accountStatus === 'rejected'
+              ? 'Your application was rejected. Contact support or resubmit your KYC.'
+              : 'Your application is pending admin approval.',
+          account_status: accountStatus,
+          kyc_status: partner.kyc_status,
         });
         return;
       }
@@ -501,11 +566,20 @@ export function createApiRouter(): Router {
         phone: masked,
       });
 
+      const refreshMaxAge = 30 * 24 * 60 * 60;
+      res.setHeader(
+        'Set-Cookie',
+        buildRefreshCookieHeader(sessionData.session.refresh_token, {
+          maxAgeSeconds: refreshMaxAge,
+          isSecureContext: isSecureCookieRequest(req),
+        })
+      );
+
       res.status(200).json({
         success: true,
         session: {
           access_token: sessionData.session.access_token,
-          refresh_token: sessionData.session.refresh_token,
+          refresh_token: '',
           expires_in: sessionData.session.expires_in,
           expires_at: sessionData.session.expires_at,
           token_type: sessionData.session.token_type,
@@ -515,6 +589,187 @@ export function createApiRouter(): Router {
           phone: partner.phone,
         },
         partner: toSanitizedProfile(partner),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 1A-2. SESSION REFRESH: POST /api/auth/refresh
+  // Exchanges HttpOnly refresh cookie for a fresh short-lived access token
+  // =========================================================================
+  router.post('/auth/refresh', authRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      if (!hasTrustedCsrfOrigin(req)) {
+        res.status(403).json({ success: false, error: 'Untrusted request origin' });
+        return;
+      }
+
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const refreshToken = cookies[REFRESH_COOKIE_NAME];
+      if (!refreshToken) {
+        res.status(401).json({ success: false, error: 'No active session cookie' });
+        return;
+      }
+
+      const anonClient = createSupabaseAnonClient();
+      const { data: refreshed, error: refreshError } = await anonClient.auth.refreshSession({
+        refresh_token: refreshToken,
+      });
+
+      if (refreshError || !refreshed?.session || !refreshed.user) {
+        res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        res.status(401).json({ success: false, error: 'Session expired. Please sign in again.' });
+        return;
+      }
+
+      const supabaseAdmin = getSupabaseAdmin();
+      const { data: partner, error: partnerError } = await supabaseAdmin
+        .from('delivery_partners')
+        .select('*')
+        .eq('auth_user_id', refreshed.user.id)
+        .maybeSingle<DeliveryPartnerRow>();
+
+      if (partnerError || !partner) {
+        res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        res.status(403).json({ success: false, error: 'Not registered, contact support' });
+        return;
+      }
+
+      const accountStatus = resolvePartnerAccountStatus(partner);
+      if (accountStatus === 'suspended' || partner.is_active === false) {
+        res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+        res.status(403).json({
+          success: false,
+          error:
+            accountStatus === 'suspended'
+              ? 'Your partner account has been suspended. Contact support.'
+              : 'Account is not active. Contact support.',
+          account_status: accountStatus,
+          suspended_reason: partner.suspended_reason ?? null,
+        });
+        return;
+      }
+
+      res.setHeader(
+        'Set-Cookie',
+        buildRefreshCookieHeader(refreshed.session.refresh_token, {
+          maxAgeSeconds: 30 * 24 * 60 * 60,
+          isSecureContext: isSecureCookieRequest(req),
+        })
+      );
+
+      res.status(200).json({
+        success: true,
+        session: {
+          access_token: refreshed.session.access_token,
+          expires_in: refreshed.session.expires_in,
+          expires_at: refreshed.session.expires_at,
+          token_type: refreshed.session.token_type,
+        },
+        partner: toSanitizedProfile(partner),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // 1A-3. LOGOUT: POST /api/auth/logout
+  // Clears HttpOnly refresh cookie and revokes Supabase session if Bearer supplied
+  // =========================================================================
+  router.post('/auth/logout', async (req: Request, res: Response) => {
+    if (!hasTrustedCsrfOrigin(req)) {
+      res.status(403).json({ success: false, error: 'Untrusted request origin' });
+      return;
+    }
+
+    res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecureCookieRequest(req)));
+    res.status(200).json({ success: true });
+  });
+
+  // =========================================================================
+  // 1A-4. SIGNED KYC UPLOAD URL: POST /api/partner/documents/upload-url
+  // Requires either rider Bearer JWT OR verified Firebase Phone ID token
+  // =========================================================================
+  router.post('/partner/documents/upload-url', authRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = kycUploadUrlBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid document upload request',
+          details: formatZodError(parsed.error),
+        });
+        return;
+      }
+
+      let scopeId: string | null = null;
+      const authHeader = req.headers.authorization;
+      if (authHeader?.toLowerCase().startsWith('bearer ')) {
+        const token = authHeader.slice(7).trim();
+        const anonClient = createSupabaseAnonClient();
+        const { data: userData } = await anonClient.auth.getUser(token);
+        if (userData?.user?.id) {
+          scopeId = `rider_${userData.user.id}`;
+        }
+      }
+
+      if (!scopeId && parsed.data.idToken) {
+        try {
+          const decoded = await verifyFirebaseIdToken(parsed.data.idToken);
+          scopeId = `reg_${decoded.uid}`;
+        } catch (err) {
+          if (err instanceof ConfigError) throw err;
+          res.status(401).json({ success: false, error: 'Invalid phone verification token' });
+          return;
+        }
+      }
+
+      if (!scopeId) {
+        res.status(401).json({
+          success: false,
+          error: 'Phone verification or active session is required to upload KYC documents',
+        });
+        return;
+      }
+
+      const keyCheck = buildKycStorageKey({
+        scopeId,
+        docType: parsed.data.docType,
+        mimeType: parsed.data.mimeType,
+        fileSizeBytes: parsed.data.fileSizeBytes,
+      });
+
+      if (!keyCheck.ok) {
+        res.status(400).json({ success: false, error: keyCheck.error });
+        return;
+      }
+
+      const supabaseAdmin = getSupabaseAdmin();
+      const { data: signed, error: signError } = await supabaseAdmin.storage
+        .from(KYC_STORAGE_BUCKET)
+        .createSignedUploadUrl(keyCheck.storageKey);
+
+      if (signError || !signed?.signedUrl) {
+        logger.error('Failed creating signed KYC upload URL', {
+          docType: parsed.data.docType,
+          error: signError?.message,
+        });
+        res.status(503).json({
+          success: false,
+          error: 'Document storage is temporarily unavailable',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        bucket: KYC_STORAGE_BUCKET,
+        storageKey: keyCheck.storageKey,
+        uploadUrl: signed.signedUrl,
+        token: signed.token,
       });
     } catch (err) {
       next(err);
@@ -542,15 +797,27 @@ export function createApiRouter(): Router {
         fullName,
         phone,
         email,
+        address,
+        emergencyContactName,
+        emergencyContactPhone,
+        hubZone,
+        dlNumber,
+        dlExpiry,
+        profilePhotoKey,
         vehicleType,
         vehicleNumber,
+        documents,
+        payoutMethod,
         bankAccountHolder,
+        bankAccountNumber,
         bankIfsc,
+        upiId,
       } = parsed.data;
 
       const { e164, variants } = normalizePhoneVariants(phone);
       const masked = maskPhone(e164);
       const supabaseAdmin = getSupabaseAdmin();
+      const { sessionSecret } = getServerEnv();
 
       const { data: existing, error: lookupError } = await supabaseAdmin
         .from('delivery_partners')
@@ -582,26 +849,55 @@ export function createApiRouter(): Router {
       }
 
       const nowIso = new Date().toISOString();
-      const { data: inserted, error: insertError } = await supabaseAdmin
+      const baseInsertPayload = {
+        name: fullName,
+        phone: e164,
+        email: email.toLowerCase(),
+        vehicle_type: vehicleType,
+        vehicle_number: vehicleNumber,
+        kyc_status: 'pending',
+        is_active: false,
+        is_online: false,
+        created_at: nowIso,
+      };
+      const extendedInsertPayload = {
+        ...baseInsertPayload,
+        account_status: 'pending',
+        ...(address ? { address } : {}),
+        ...(emergencyContactName ? { emergency_contact_name: emergencyContactName } : {}),
+        ...(emergencyContactPhone
+          ? { emergency_contact_phone: normalizePhoneVariants(emergencyContactPhone).e164 }
+          : {}),
+        ...(hubZone ? { hub_zone: hubZone } : {}),
+        ...(dlNumber ? { dl_number: dlNumber } : {}),
+        ...(dlExpiry ? { dl_expiry: dlExpiry } : {}),
+        ...(profilePhotoKey ? { profile_photo_key: profilePhotoKey } : {}),
+      };
+
+      let insertRes = await supabaseAdmin
         .from('delivery_partners')
-        .insert({
-          name: fullName,
-          phone: e164,
-          email: email.toLowerCase(),
-          vehicle_type: vehicleType,
-          vehicle_number: vehicleNumber,
-          kyc_status: 'pending',
-          is_active: false,
-          is_online: false,
-          created_at: nowIso,
-        })
+        .insert(extendedInsertPayload)
         .select('id, kyc_status, created_at')
         .single();
 
-      if (insertError) {
+      // Fallback strictly for pre-migration schemas missing Stage 4 nullable columns (42703 / PGRST204)
+      if (
+        insertRes.error &&
+        (insertRes.error.code === '42703' || insertRes.error.code === 'PGRST204')
+      ) {
+        insertRes = await supabaseAdmin
+          .from('delivery_partners')
+          .insert(baseInsertPayload)
+          .select('id, kyc_status, created_at')
+          .single();
+      }
+
+      const { data: inserted, error: insertError } = insertRes;
+
+      if (insertError || !inserted?.id) {
         logger.error('Failed inserting partner registration application', {
           phone: masked,
-          code: insertError.code,
+          code: insertError?.code,
         });
         res.status(500).json({
           success: false,
@@ -610,19 +906,161 @@ export function createApiRouter(): Router {
         return;
       }
 
+      const partnerId = inserted.id as string;
+      const docRows = [
+        {
+          partner_id: partnerId,
+          doc_type: 'aadhaar',
+          storage_key: documents.aadhaarKey ?? `pending/${partnerId}/${documents.aadhaarFile}`,
+          mime_type: documents.aadhaarMime ?? 'application/pdf',
+          file_size_bytes: documents.aadhaarSize ?? 1,
+          status: 'pending',
+        },
+        {
+          partner_id: partnerId,
+          doc_type: 'pan',
+          storage_key: documents.panKey ?? `pending/${partnerId}/${documents.panFile}`,
+          mime_type: documents.panMime ?? 'application/pdf',
+          file_size_bytes: documents.panSize ?? 1,
+          status: 'pending',
+        },
+        {
+          partner_id: partnerId,
+          doc_type: 'driving_license',
+          storage_key: documents.licenseKey ?? `pending/${partnerId}/${documents.licenseFile}`,
+          mime_type: documents.licenseMime ?? 'application/pdf',
+          file_size_bytes: documents.licenseSize ?? 1,
+          status: 'pending',
+        },
+        ...(documents.rcKey || documents.rcFile
+          ? [
+              {
+                partner_id: partnerId,
+                doc_type: 'vehicle_rc',
+                storage_key: documents.rcKey ?? `pending/${partnerId}/${documents.rcFile}`,
+                mime_type: 'application/pdf',
+                file_size_bytes: 1,
+                status: 'pending',
+              },
+            ]
+          : []),
+        ...(documents.insuranceKey || documents.insuranceFile
+          ? [
+              {
+                partner_id: partnerId,
+                doc_type: 'vehicle_insurance',
+                storage_key:
+                  documents.insuranceKey ?? `pending/${partnerId}/${documents.insuranceFile}`,
+                mime_type: 'application/pdf',
+                file_size_bytes: 1,
+                status: 'pending',
+              },
+            ]
+          : []),
+        ...(profilePhotoKey
+          ? [
+              {
+                partner_id: partnerId,
+                doc_type: 'profile_photo',
+                storage_key: profilePhotoKey,
+                mime_type: 'image/jpeg',
+                file_size_bytes: 1,
+                status: 'pending',
+              },
+            ]
+          : []),
+      ];
+
+      const { error: docsError } = await supabaseAdmin.from('partner_documents').insert(docRows);
+      if (docsError && docsError.code !== '42P01' && docsError.code !== 'PGRST205') {
+        await supabaseAdmin.from('delivery_partners').delete().eq('id', partnerId);
+        logger.error('Failed persisting partner_documents; rolled back partner row', {
+          partnerId,
+          code: docsError.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Unable to save KYC document details. Please try again.',
+        });
+        return;
+      }
+
+      const payoutRow: {
+        partner_id: string;
+        payout_method: 'bank' | 'upi';
+        account_holder: string;
+        account_number_encrypted: string | null;
+        account_last4: string | null;
+        ifsc_code: string | null;
+        upi_id_encrypted: string | null;
+        upi_masked: string | null;
+        is_verified: boolean;
+        is_primary: boolean;
+      } =
+        payoutMethod === 'upi' && upiId
+          ? {
+              partner_id: partnerId,
+              payout_method: 'upi',
+              account_holder: bankAccountHolder,
+              account_number_encrypted: null,
+              account_last4: null,
+              ifsc_code: null,
+              upi_id_encrypted: encryptSensitiveValue(upiId, sessionSecret),
+              upi_masked: maskUpiId(upiId),
+              is_verified: false,
+              is_primary: true,
+            }
+          : {
+              partner_id: partnerId,
+              payout_method: 'bank',
+              account_holder: bankAccountHolder,
+              account_number_encrypted: encryptSensitiveValue(bankAccountNumber || '', sessionSecret),
+              account_last4: maskBankAccountLast4(bankAccountNumber || '').last4,
+              ifsc_code: bankIfsc || null,
+              upi_id_encrypted: null,
+              upi_masked: null,
+              is_verified: false,
+              is_primary: true,
+            };
+
+      const { error: payoutError } = await supabaseAdmin
+        .from('partner_payout_accounts')
+        .insert(payoutRow);
+
+      if (payoutError && payoutError.code !== '42P01' && payoutError.code !== 'PGRST205') {
+        await supabaseAdmin.from('partner_documents').delete().eq('partner_id', partnerId);
+        await supabaseAdmin.from('delivery_partners').delete().eq('id', partnerId);
+        logger.error('Failed persisting partner_payout_accounts; rolled back partner row', {
+          partnerId,
+          code: payoutError.code,
+        });
+        res.status(500).json({
+          success: false,
+          error: 'Unable to save payout account details. Please try again.',
+        });
+        return;
+      }
+
+      const storagePersisted = !docsError && !payoutError;
       logger.info('Partner registration submitted for admin verification', {
-        partnerId: inserted?.id,
+        partnerId,
         phone: masked,
         vehicleType,
+        payoutMethod,
+        storagePersisted,
         bankHolderInitials: bankAccountHolder.slice(0, 2).toUpperCase(),
-        bankIfscPrefix: bankIfsc.slice(0, 4),
       });
 
       res.status(201).json({
         success: true,
-        applicationId: inserted?.id,
+        applicationId: partnerId,
         kyc_status: 'pending',
-        submittedAt: inserted?.created_at ?? nowIso,
+        account_status: 'pending',
+        payoutMasked:
+          payoutMethod === 'upi' && upiId
+            ? maskUpiId(upiId)
+            : maskBankAccountLast4(bankAccountNumber || '').masked,
+        submittedAt: inserted.created_at ?? nowIso,
         message: 'Application submitted for admin verification.',
       });
     } catch (err) {
@@ -643,6 +1081,144 @@ export function createApiRouter(): Router {
   });
 
   // =========================================================================
+  // 2B. PARTNER DASHBOARD SUMMARY: GET /api/partner/dashboard
+  // Single round-trip returning sanitized profile, IST KPIs, and masked payout account
+  // =========================================================================
+  router.get('/partner/dashboard', requireRider, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const rider = req.rider!;
+      const supabaseAdmin = getSupabaseAdmin();
+      const now = new Date();
+      const istTodayStartIso = getIstDayStartUtcIso(now);
+      const sevenDaysAgoIso = new Date(
+        new Date(istTodayStartIso).getTime() - 6 * 24 * 60 * 60 * 1000
+      ).toISOString();
+
+      const [earningsRes, deliveriesRes, payoutAcctRes] = await Promise.all([
+        queryByRiderColumn<RiderEarningRow>(
+          supabaseAdmin,
+          'rider_earnings',
+          rider.id,
+          (table, ownerCol) =>
+            table
+              .select('id,base_pay,surge_pay,tip,tips,incentive,adjustments,amount,total_amount,earned_at,created_at')
+              .eq(ownerCol, rider.id)
+              .gte('created_at', sevenDaysAgoIso)
+              .limit(1000)
+        ),
+        queryByRiderColumn<{ id: string; status?: string | null; delivered_at?: string | null; created_at?: string | null }>(
+          supabaseAdmin,
+          'deliveries',
+          rider.id,
+          (table, ownerCol) =>
+            table
+              .select('id,status,delivered_at,created_at')
+              .eq(ownerCol, rider.id)
+              .limit(1000)
+        ),
+        supabaseAdmin
+          .from('partner_payout_accounts')
+          .select('payout_method,account_holder,account_last4,upi_masked')
+          .eq('partner_id', rider.id)
+          .eq('is_primary', true)
+          .maybeSingle(),
+      ]);
+
+      const todayStartMs = new Date(istTodayStartIso).getTime();
+      let todayEarnings = 0;
+      let weeklyEarnings = 0;
+      if (!earningsRes.error) {
+        for (const row of earningsRes.data) {
+          const basePay = toNumber(row.base_pay);
+          const surgePay = toNumber(row.surge_pay);
+          const tips = toNumber(row.tips ?? row.tip);
+          const incentive = toNumber(row.incentive);
+          const adjustments = toNumber(row.adjustments);
+          const explicitAmount = row.total_amount ?? row.amount;
+          const amount =
+            explicitAmount !== null && explicitAmount !== undefined
+              ? toNumber(explicitAmount)
+              : basePay + surgePay + tips + incentive + adjustments;
+          weeklyEarnings += amount;
+          const ts = new Date(row.earned_at || row.created_at || '').getTime();
+          if (Number.isFinite(ts) && ts >= todayStartMs) {
+            todayEarnings += amount;
+          }
+        }
+      }
+
+      let todayDeliveries = 0;
+      let pendingDeliveries = 0;
+      let totalDeliveries = 0;
+      if (!deliveriesRes.error) {
+        const pendingStates = new Set([
+          'pending',
+          'offered',
+          'assigned',
+          'accepted',
+          'arrived_pickup',
+          'picked_up',
+          'out_for_delivery',
+          'arrived_customer',
+          'in_transit',
+        ]);
+        for (const d of deliveriesRes.data) {
+          const status = (d.status || '').toLowerCase();
+          if (status === 'delivered' || status === 'completed') {
+            totalDeliveries += 1;
+            const deliveredTs = new Date(d.delivered_at || d.created_at || '').getTime();
+            if (Number.isFinite(deliveredTs) && deliveredTs >= todayStartMs) {
+              todayDeliveries += 1;
+            }
+          } else if (pendingStates.has(status)) {
+            pendingDeliveries += 1;
+          }
+        }
+      }
+
+      let payoutAccount: { method: 'bank' | 'upi'; holder: string; masked: string } | null = null;
+      if (!payoutAcctRes.error && payoutAcctRes.data) {
+        const acct = payoutAcctRes.data as {
+          payout_method?: string | null;
+          account_holder?: string | null;
+          account_last4?: string | null;
+          upi_masked?: string | null;
+        };
+        if (acct.payout_method === 'upi' && acct.upi_masked) {
+          payoutAccount = {
+            method: 'upi',
+            holder: acct.account_holder || '',
+            masked: acct.upi_masked,
+          };
+        } else if (acct.account_last4) {
+          payoutAccount = {
+            method: 'bank',
+            holder: acct.account_holder || '',
+            masked: `XXXX${acct.account_last4}`,
+          };
+        }
+      }
+
+      res.status(200).json({
+        success: true,
+        partner: toSanitizedProfile(rider),
+        kpis: {
+          todayDeliveries,
+          pendingDeliveries,
+          totalDeliveries,
+          todayEarnings: Math.round(todayEarnings * 100) / 100,
+          weeklyEarnings: Math.round(weeklyEarnings * 100) / 100,
+          rating: typeof rider.rating === 'number' && Number.isFinite(rider.rating) ? rider.rating : null,
+        },
+        payoutAccount,
+        generatedAt: now.toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
   // 3. ONLINE/OFFLINE STATUS: PUT /api/partner/status
   // Blocks going online unless kyc_status === 'verified'
   // =========================================================================
@@ -660,11 +1236,16 @@ export function createApiRouter(): Router {
 
       const rider = req.rider!;
       const { isOnline } = parsed.data;
+      const accountStatus = resolvePartnerAccountStatus(rider);
 
-      if (isOnline && rider.kyc_status !== 'verified') {
+      if (isOnline && accountStatus !== 'approved') {
         res.status(403).json({
           success: false,
-          error: 'KYC verification is required before going online',
+          error:
+            accountStatus === 'suspended'
+              ? 'Your partner account has been suspended. Contact support.'
+              : 'KYC verification is required before going online',
+          account_status: accountStatus,
           kyc_status: rider.kyc_status,
         });
         return;

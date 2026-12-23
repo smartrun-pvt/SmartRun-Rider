@@ -4,6 +4,7 @@ const DEFAULT_TIMEOUT_MS = 12_000;
 
 // In-memory session token store (never persisted to localStorage or sessionStorage)
 let inMemoryAccessToken: string | null = null;
+let inflightRefreshPromise: Promise<SanitizedPartnerProfile | null> | null = null;
 
 export function setRiderAccessToken(token: string | null): void {
   inMemoryAccessToken = token;
@@ -25,7 +26,7 @@ export class ApiError extends Error {
   }
 }
 
-async function apiRequest<T>(
+async function rawFetchJson<T>(
   path: string,
   options: {
     method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -44,6 +45,7 @@ async function apiRequest<T>(
   try {
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      'X-Requested-With': 'SmartRunRider',
     };
 
     if (options.body !== undefined) {
@@ -57,6 +59,7 @@ async function apiRequest<T>(
     const res = await fetch(path, {
       method: options.method ?? 'GET',
       headers,
+      credentials: 'same-origin',
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
     });
@@ -74,6 +77,35 @@ async function apiRequest<T>(
   } finally {
     clearTimeout(timeout);
     options.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+    body?: unknown;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    skipAuth?: boolean;
+    skipRefreshRetry?: boolean;
+  } = {}
+): Promise<T> {
+  try {
+    return await rawFetchJson<T>(path, options);
+  } catch (err) {
+    if (
+      err instanceof ApiError &&
+      err.status === 401 &&
+      !options.skipAuth &&
+      !options.skipRefreshRetry
+    ) {
+      const refreshedPartner = await riderApi.refreshSession();
+      if (refreshedPartner) {
+        return rawFetchJson<T>(path, options);
+      }
+    }
+    throw err;
   }
 }
 
@@ -102,21 +134,92 @@ export const riderApi = {
     return data;
   },
 
+  async refreshSession(): Promise<SanitizedPartnerProfile | null> {
+    if (inflightRefreshPromise) return inflightRefreshPromise;
+
+    inflightRefreshPromise = (async () => {
+      try {
+        const data = await rawFetchJson<{
+          success: boolean;
+          session: { access_token: string; expires_in: number; expires_at?: number; token_type: string };
+          partner: SanitizedPartnerProfile;
+        }>('/api/auth/refresh', {
+          method: 'POST',
+          skipAuth: true,
+          timeoutMs: 8000,
+        });
+        if (data.session?.access_token) {
+          setRiderAccessToken(data.session.access_token);
+          return data.partner;
+        }
+        return null;
+      } catch {
+        setRiderAccessToken(null);
+        return null;
+      } finally {
+        inflightRefreshPromise = null;
+      }
+    })();
+
+    return inflightRefreshPromise;
+  },
+
+  async getKycUploadUrl(payload: {
+    docType: 'aadhaar' | 'pan' | 'driving_license' | 'vehicle_rc' | 'vehicle_insurance' | 'profile_photo';
+    mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+    fileSizeBytes: number;
+    idToken?: string;
+  }) {
+    return apiRequest<{
+      success: boolean;
+      bucket: string;
+      storageKey: string;
+      uploadUrl: string;
+      token: string;
+    }>('/api/partner/documents/upload-url', {
+      method: 'POST',
+      body: payload,
+      skipAuth: !inMemoryAccessToken,
+    });
+  },
+
   registerPartner(
     payload: {
       fullName: string;
       phone: string;
       email: string;
+      address?: string;
+      emergencyContactName?: string;
+      emergencyContactPhone?: string;
+      hubZone?: 'kolkata_salt_lake' | 'kolkata_new_town' | 'kolkata_park_street' | 'howrah';
+      dlNumber?: string;
+      dlExpiry?: string;
+      profilePhotoKey?: string;
       vehicleType: 'bike' | 'scooter' | 'ev' | 'three_wheeler';
       vehicleNumber: string;
       documents: {
         aadhaarFile: string;
         panFile: string;
         licenseFile: string;
+        rcFile?: string;
+        insuranceFile?: string;
+        aadhaarKey?: string;
+        panKey?: string;
+        licenseKey?: string;
+        rcKey?: string;
+        insuranceKey?: string;
+        aadhaarMime?: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+        panMime?: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+        licenseMime?: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+        aadhaarSize?: number;
+        panSize?: number;
+        licenseSize?: number;
       };
+      payoutMethod?: 'bank' | 'upi';
       bankAccountHolder: string;
-      bankAccountNumber: string;
-      bankIfsc: string;
+      bankAccountNumber?: string;
+      bankIfsc?: string;
+      upiId?: string;
     },
     signal?: AbortSignal
   ) {
@@ -124,6 +227,8 @@ export const riderApi = {
       success: boolean;
       applicationId: string;
       kyc_status: 'pending' | 'verified' | 'rejected';
+      account_status?: 'pending' | 'approved' | 'rejected' | 'suspended';
+      payoutMasked?: string;
       submittedAt: string;
       message: string;
     }>('/api/auth/register', {
@@ -138,12 +243,42 @@ export const riderApi = {
     setRiderAccessToken(null);
   },
 
+  async logoutServer() {
+    setRiderAccessToken(null);
+    await rawFetchJson('/api/auth/logout', {
+      method: 'POST',
+      skipAuth: true,
+      timeoutMs: 6000,
+    }).catch(() => {});
+  },
+
   getMe(signal?: AbortSignal) {
     return apiRequest<{
       success: boolean;
       partner: SanitizedPartnerProfile;
       kyc_status: string;
     }>('/api/partner/me', { signal });
+  },
+
+  getDashboardSummary(signal?: AbortSignal) {
+    return apiRequest<{
+      success: boolean;
+      partner: SanitizedPartnerProfile;
+      kpis: {
+        todayDeliveries: number;
+        pendingDeliveries: number;
+        totalDeliveries: number;
+        todayEarnings: number;
+        weeklyEarnings: number;
+        rating: number | null;
+      };
+      payoutAccount: {
+        method: 'bank' | 'upi';
+        holder: string;
+        masked: string;
+      } | null;
+      generatedAt: string;
+    }>('/api/partner/dashboard', { signal });
   },
 
   updateStatus(isOnline: boolean, signal?: AbortSignal) {

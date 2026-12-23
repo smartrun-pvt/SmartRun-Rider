@@ -40,6 +40,7 @@ async function startServer() {
       const isAllowed = isSameHost || env.allowedOrigins.includes(origin);
       if (isAllowed) {
         res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With');

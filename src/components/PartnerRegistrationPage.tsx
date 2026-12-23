@@ -40,13 +40,22 @@ export interface PartnerRegistrationRecord {
   fullName: string;
   phone: string;
   email: string;
+  address?: string;
+  emergencyContactName?: string;
+  emergencyContactPhone?: string;
+  hubZone?: 'kolkata_salt_lake' | 'kolkata_new_town' | 'kolkata_park_street' | 'howrah';
+  dlNumber?: string;
+  dlExpiry?: string;
   vehicleType: 'bike' | 'scooter' | 'ev' | 'three_wheeler';
   vehicleNumber: string;
   documents: {
     aadhaarFile: string;
     panFile: string;
     licenseFile: string;
+    rcFile?: string;
+    insuranceFile?: string;
   };
+  payoutMethod?: 'bank' | 'upi';
   bankAccountHolder: string;
   bankAccountMasked: string;
   bankIfsc: string;
@@ -117,30 +126,43 @@ export function PartnerRegistrationPage({
   const [isCheckingStatus, setIsCheckingStatus] = useState<boolean>(false);
   const [statusCheckMessage, setStatusCheckMessage] = useState<string | null>(null);
 
-  // Step 1: Name, Mobile & Email
+  // Step 1: Name, Mobile, Email & Onboarding Details
   const [fullName, setFullName] = useState<string>('');
   const [phoneDigits, setPhoneDigits] = useState<string>('');
   const [email, setEmail] = useState<string>('');
+  const [address, setAddress] = useState<string>('');
+  const [emergencyContactName, setEmergencyContactName] = useState<string>('');
+  const [emergencyContactPhone, setEmergencyContactPhone] = useState<string>('');
+  const [hubZone, setHubZone] = useState<'kolkata_salt_lake' | 'kolkata_new_town' | 'kolkata_park_street' | 'howrah'>('kolkata_salt_lake');
 
   // Step 2: Mobile OTP
   const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [resendSeconds, setResendSeconds] = useState<number>(0);
   const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const verifiedIdTokenRef = useRef<string | null>(null);
 
-  // Step 3: Documents
+  // Step 3: Documents (filename + real File object for signed upload)
   const [aadhaarFile, setAadhaarFile] = useState<string>('');
   const [panFile, setPanFile] = useState<string>('');
   const [licenseFile, setLicenseFile] = useState<string>('');
+  const [rcFile, setRcFile] = useState<string>('');
+  const [insuranceFile, setInsuranceFile] = useState<string>('');
+  const [profilePhotoFile, setProfilePhotoFile] = useState<string>('');
+  const docFilesRef = useRef<Partial<Record<'aadhaar' | 'pan' | 'driving_license' | 'vehicle_rc' | 'vehicle_insurance' | 'profile_photo', File>>>({});
 
-  // Step 4: Vehicle Details
+  // Step 4: Vehicle & DL Details
   const [vehicleType, setVehicleType] = useState<'bike' | 'scooter' | 'ev' | 'three_wheeler'>('bike');
   const [vehicleNumber, setVehicleNumber] = useState<string>('');
+  const [dlNumber, setDlNumber] = useState<string>('');
+  const [dlExpiry, setDlExpiry] = useState<string>('');
 
-  // Step 5: Bank Account Details
+  // Step 5: Payout Details (Bank Account or UPI)
+  const [payoutMethod, setPayoutMethod] = useState<'bank' | 'upi'>('bank');
   const [bankAccountHolder, setBankAccountHolder] = useState<string>('');
   const [bankAccountNumber, setBankAccountNumber] = useState<string>('');
   const [confirmAccountNumber, setConfirmAccountNumber] = useState<string>('');
   const [bankIfsc, setBankIfsc] = useState<string>('');
+  const [upiId, setUpiId] = useState<string>('');
 
   // Step 6: Submitted Application State
   const [submittedRecord, setSubmittedRecord] = useState<PartnerRegistrationRecord | null>(null);
@@ -390,6 +412,7 @@ export function PartnerRegistrationPage({
     setIsSubmitting(true);
     try {
       const credential = await confirmationResultRef.current.confirm(code);
+      verifiedIdTokenRef.current = await credential.user.getIdToken();
       await syncRiderProfileToFirestore(credential.user, fullName.trim());
       setStep('documents');
     } catch (err) {
@@ -400,11 +423,16 @@ export function PartnerRegistrationPage({
   };
 
   const handleFilePick = (
+    docType: 'aadhaar' | 'pan' | 'driving_license' | 'vehicle_rc' | 'vehicle_insurance' | 'profile_photo',
     setter: React.Dispatch<React.SetStateAction<string>>,
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (docType === 'profile_photo' && !file.type.startsWith('image/')) {
+      setErrorMsg('Profile photo must be a JPG, PNG, or WebP image.');
+      return;
+    }
     if (!ALLOWED_MIME_TYPES.has(file.type)) {
       setErrorMsg('Only JPG, PNG, WebP, or PDF documents are accepted.');
       return;
@@ -414,6 +442,7 @@ export function PartnerRegistrationPage({
       return;
     }
     setErrorMsg(null);
+    docFilesRef.current[docType] = file;
     setter(sanitizeFileName(file.name));
   };
 
@@ -431,7 +460,7 @@ export function PartnerRegistrationPage({
     e.preventDefault();
     const normalizedReg = vehicleNumber.trim().toUpperCase().replace(/[\s-]/g, '');
     if (!/^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}$/.test(normalizedReg)) {
-      setErrorMsg('Enter a valid Indian vehicle number (e.g. KA01AB1234).');
+      setErrorMsg('Enter a valid Indian vehicle number (e.g. WB02AB1234).');
       return;
     }
     setVehicleNumber(normalizedReg);
@@ -450,22 +479,30 @@ export function PartnerRegistrationPage({
     const accNum = bankAccountNumber.replace(/\D/g, '');
     const confirmNum = confirmAccountNumber.replace(/\D/g, '');
     const ifsc = bankIfsc.trim().toUpperCase();
+    const normalizedUpi = upiId.trim().toLowerCase();
 
     if (holder.length < 2) {
-      setErrorMsg('Enter the bank account holder name.');
+      setErrorMsg('Enter the account holder name.');
       return;
     }
-    if (!/^\d{9,18}$/.test(accNum)) {
-      setErrorMsg('Account number must be between 9 and 18 digits.');
-      return;
-    }
-    if (accNum !== confirmNum) {
-      setErrorMsg('Account numbers do not match.');
-      return;
-    }
-    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
-      setErrorMsg('Enter a valid 11-character IFSC code (e.g. HDFC0001234).');
-      return;
+    if (payoutMethod === 'upi') {
+      if (!/^[a-z0-9._-]{2,256}@[a-z]{2,64}$/.test(normalizedUpi)) {
+        setErrorMsg('Enter a valid UPI ID (e.g. name@okaxis).');
+        return;
+      }
+    } else {
+      if (!/^\d{9,18}$/.test(accNum)) {
+        setErrorMsg('Account number must be between 9 and 18 digits.');
+        return;
+      }
+      if (accNum !== confirmNum) {
+        setErrorMsg('Account numbers do not match.');
+        return;
+      }
+      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+        setErrorMsg('Enter a valid 11-character IFSC code (e.g. HDFC0001234).');
+        return;
+      }
     }
 
     setErrorMsg(null);
@@ -473,58 +510,141 @@ export function PartnerRegistrationPage({
     abortControllerRef.current?.abort();
     abortControllerRef.current = new AbortController();
 
-    const formattedPhone = `+91 ${phoneDigits.slice(0, 5)} ${phoneDigits.slice(5)}`;
-    const payload = {
-      fullName: fullName.trim(),
-      phone: `+91${phoneDigits}`,
-      email: email.trim().toLowerCase(),
-      vehicleType,
-      vehicleNumber,
-      documents: {
-        aadhaarFile,
-        panFile,
-        licenseFile,
-      },
-      bankAccountHolder: holder,
-      bankAccountNumber: accNum,
-      bankIfsc: ifsc,
+    const uploadSingleDoc = async (
+      docType: 'aadhaar' | 'pan' | 'driving_license' | 'vehicle_rc' | 'vehicle_insurance' | 'profile_photo'
+    ): Promise<{ key?: string; mime?: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf'; size?: number }> => {
+      const file = docFilesRef.current[docType];
+      const idToken = verifiedIdTokenRef.current ?? undefined;
+      if (!file || !idToken) return {};
+      const mimeType = file.type as 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+      try {
+        const signed = await riderApi.getKycUploadUrl({
+          docType,
+          mimeType,
+          fileSizeBytes: file.size,
+          idToken,
+        });
+        const putRes = await fetch(signed.uploadUrl, {
+          method: 'PUT',
+          headers: { 'Content-Type': mimeType },
+          body: file,
+        });
+        if (!putRes.ok) {
+          throw new Error(`Upload failed (${putRes.status})`);
+        }
+        return { key: signed.storageKey, mime: mimeType, size: file.size };
+      } catch (uploadErr) {
+        // Re-throw real failures; only skip upload gracefully if storage returns 503 (unconfigured preview)
+        if (uploadErr instanceof ApiError && uploadErr.status === 503) {
+          return { mime: mimeType, size: file.size };
+        }
+        throw uploadErr;
+      }
     };
 
     try {
-      let applicationId = `APP-${Date.now().toString().slice(-6)}`;
-      let submittedAt = new Date().toISOString();
+      const [aadhaarUp, panUp, licenseUp, rcUp, insUp, photoUp] = await Promise.all([
+        uploadSingleDoc('aadhaar'),
+        uploadSingleDoc('pan'),
+        uploadSingleDoc('driving_license'),
+        uploadSingleDoc('vehicle_rc'),
+        uploadSingleDoc('vehicle_insurance'),
+        uploadSingleDoc('profile_photo'),
+      ]);
 
-      try {
-        const res = await riderApi.registerPartner(payload, abortControllerRef.current.signal);
-        if (res.applicationId) applicationId = res.applicationId;
-        if (res.submittedAt) submittedAt = res.submittedAt;
-      } catch (apiErr) {
-        if (apiErr instanceof DOMException && apiErr.name === 'AbortError') return;
-        // Surface real duplicate / validation errors; allow graceful preview fallback only when Supabase secrets aren't configured (503)
-        if (apiErr instanceof ApiError && apiErr.status !== 503 && apiErr.status !== 500) {
-          setErrorMsg(apiErr.message);
-          return;
-        }
-      }
+      const formattedPhone = `+91 ${phoneDigits.slice(0, 5)} ${phoneDigits.slice(5)}`;
+      const cleanEmergencyPhone = emergencyContactPhone.replace(/\D/g, '').slice(-10);
+      const payload = {
+        fullName: fullName.trim(),
+        phone: `+91${phoneDigits}`,
+        email: email.trim().toLowerCase(),
+        ...(address.trim().length >= 5 ? { address: address.trim() } : {}),
+        ...(emergencyContactName.trim().length >= 2
+          ? { emergencyContactName: emergencyContactName.trim() }
+          : {}),
+        ...(/^[6-9]\d{9}$/.test(cleanEmergencyPhone)
+          ? { emergencyContactPhone: `+91${cleanEmergencyPhone}` }
+          : {}),
+        hubZone,
+        ...(dlNumber.trim() ? { dlNumber: dlNumber.trim().toUpperCase() } : {}),
+        ...(dlExpiry ? { dlExpiry } : {}),
+        ...(photoUp.key ? { profilePhotoKey: photoUp.key } : {}),
+        vehicleType,
+        vehicleNumber,
+        documents: {
+          aadhaarFile,
+          panFile,
+          licenseFile,
+          ...(rcFile ? { rcFile } : {}),
+          ...(insuranceFile ? { insuranceFile } : {}),
+          ...(aadhaarUp.key ? { aadhaarKey: aadhaarUp.key } : {}),
+          ...(panUp.key ? { panKey: panUp.key } : {}),
+          ...(licenseUp.key ? { licenseKey: licenseUp.key } : {}),
+          ...(rcUp.key ? { rcKey: rcUp.key } : {}),
+          ...(insUp.key ? { insuranceKey: insUp.key } : {}),
+          ...(aadhaarUp.mime ? { aadhaarMime: aadhaarUp.mime } : {}),
+          ...(panUp.mime ? { panMime: panUp.mime } : {}),
+          ...(licenseUp.mime ? { licenseMime: licenseUp.mime } : {}),
+          ...(aadhaarUp.size ? { aadhaarSize: aadhaarUp.size } : {}),
+          ...(panUp.size ? { panSize: panUp.size } : {}),
+          ...(licenseUp.size ? { licenseSize: licenseUp.size } : {}),
+        },
+        payoutMethod,
+        bankAccountHolder: holder,
+        ...(payoutMethod === 'upi'
+          ? { upiId: normalizedUpi }
+          : { bankAccountNumber: accNum, bankIfsc: ifsc }),
+      };
+
+      const res = await riderApi.registerPartner(payload, abortControllerRef.current.signal);
+      const maskedPayout =
+        res.payoutMasked ??
+        (payoutMethod === 'upi'
+          ? `${normalizedUpi.slice(0, 2)}***@${normalizedUpi.split('@')[1]}`
+          : maskBankAccount(accNum));
 
       const record: PartnerRegistrationRecord = {
-        applicationId,
+        applicationId: res.applicationId,
         fullName: payload.fullName,
         phone: formattedPhone,
         email: payload.email,
+        address: payload.address,
+        emergencyContactName: payload.emergencyContactName,
+        emergencyContactPhone: payload.emergencyContactPhone,
+        hubZone,
+        dlNumber: payload.dlNumber,
+        dlExpiry: payload.dlExpiry,
         vehicleType,
         vehicleNumber,
-        documents: payload.documents,
+        documents: {
+          aadhaarFile,
+          panFile,
+          licenseFile,
+          ...(rcFile ? { rcFile } : {}),
+          ...(insuranceFile ? { insuranceFile } : {}),
+        },
+        payoutMethod,
         bankAccountHolder: holder,
-        bankAccountMasked: maskBankAccount(accNum),
-        bankIfsc: ifsc,
+        bankAccountMasked: maskedPayout,
+        bankIfsc: payoutMethod === 'bank' ? ifsc : 'UPI',
         kycStatus: 'pending',
-        submittedAt,
+        submittedAt: res.submittedAt,
       };
 
       setSubmittedRecord(record);
       onComplete(record);
       setStep('verification');
+    } catch (apiErr) {
+      if (apiErr instanceof DOMException && apiErr.name === 'AbortError') return;
+      if (apiErr instanceof ApiError) {
+        setErrorMsg(
+          apiErr.status === 503
+            ? 'Partner registration backend is currently unavailable. Please try again later.'
+            : apiErr.message
+        );
+        return;
+      }
+      setErrorMsg('Unable to submit your application right now. Check your connection and try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -645,6 +765,70 @@ export function PartnerRegistrationPage({
                       placeholder="arjun.sharma@smartrun.in"
                       maxLength={160}
                       className="flex-1 h-full text-sm text-slate-950 bg-transparent focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="reg-address" className="block text-xs font-semibold text-slate-700">
+                    Residential Address <span className="text-slate-400 font-normal">(Optional)</span>
+                  </label>
+                  <input
+                    id="reg-address"
+                    type="text"
+                    value={address}
+                    onChange={(e) => setAddress(e.target.value)}
+                    placeholder="Sector V, Salt Lake, Kolkata"
+                    maxLength={300}
+                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm text-slate-950 focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="reg-hub-zone" className="block text-xs font-semibold text-slate-700">
+                    Preferred Kolkata Hub Zone
+                  </label>
+                  <select
+                    id="reg-hub-zone"
+                    value={hubZone}
+                    onChange={(e) => setHubZone(e.target.value as typeof hubZone)}
+                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-950 focus:outline-none focus:border-emerald-600"
+                  >
+                    <option value="kolkata_salt_lake">Salt Lake Sector V</option>
+                    <option value="kolkata_new_town">New Town Action Area I</option>
+                    <option value="kolkata_park_street">Park Street</option>
+                    <option value="howrah">Howrah</option>
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label htmlFor="reg-emerg-name" className="block text-xs font-semibold text-slate-700">
+                      Emergency Contact <span className="text-slate-400 font-normal">(Optional)</span>
+                    </label>
+                    <input
+                      id="reg-emerg-name"
+                      type="text"
+                      value={emergencyContactName}
+                      onChange={(e) => setEmergencyContactName(e.target.value)}
+                      placeholder="Contact name"
+                      maxLength={100}
+                      className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm text-slate-950 focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="reg-emerg-phone" className="block text-xs font-semibold text-slate-700">
+                      Emergency Phone
+                    </label>
+                    <input
+                      id="reg-emerg-phone"
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      value={emergencyContactPhone}
+                      onChange={(e) => setEmergencyContactPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                      placeholder="9830000000"
+                      className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-950 focus:outline-none focus:border-emerald-600"
                     />
                   </div>
                 </div>
@@ -812,26 +996,64 @@ export function PartnerRegistrationPage({
               </div>
 
               <div className="space-y-3">
-                {[
-                  {
-                    id: 'doc-aadhaar',
-                    label: 'Aadhaar Card',
-                    value: aadhaarFile,
-                    setter: setAadhaarFile,
-                  },
-                  {
-                    id: 'doc-pan',
-                    label: 'PAN Card',
-                    value: panFile,
-                    setter: setPanFile,
-                  },
-                  {
-                    id: 'doc-dl',
-                    label: 'Driving License',
-                    value: licenseFile,
-                    setter: setLicenseFile,
-                  },
-                ].map((doc) => (
+                {(
+                  [
+                    {
+                      id: 'doc-aadhaar',
+                      docType: 'aadhaar' as const,
+                      label: 'Aadhaar Card',
+                      value: aadhaarFile,
+                      setter: setAadhaarFile,
+                      accept: '.jpg,.jpeg,.png,.webp,.pdf',
+                      hint: 'Tap to upload JPG, PNG, or PDF',
+                    },
+                    {
+                      id: 'doc-pan',
+                      docType: 'pan' as const,
+                      label: 'PAN Card',
+                      value: panFile,
+                      setter: setPanFile,
+                      accept: '.jpg,.jpeg,.png,.webp,.pdf',
+                      hint: 'Tap to upload JPG, PNG, or PDF',
+                    },
+                    {
+                      id: 'doc-dl',
+                      docType: 'driving_license' as const,
+                      label: 'Driving License',
+                      value: licenseFile,
+                      setter: setLicenseFile,
+                      accept: '.jpg,.jpeg,.png,.webp,.pdf',
+                      hint: 'Tap to upload JPG, PNG, or PDF',
+                    },
+                    {
+                      id: 'doc-photo',
+                      docType: 'profile_photo' as const,
+                      label: 'Profile Photo (Optional)',
+                      value: profilePhotoFile,
+                      setter: setProfilePhotoFile,
+                      accept: '.jpg,.jpeg,.png,.webp',
+                      hint: 'Clear selfie in JPG, PNG, or WebP',
+                    },
+                    {
+                      id: 'doc-rc',
+                      docType: 'vehicle_rc' as const,
+                      label: 'Vehicle RC (Optional)',
+                      value: rcFile,
+                      setter: setRcFile,
+                      accept: '.jpg,.jpeg,.png,.webp,.pdf',
+                      hint: 'Registration certificate copy',
+                    },
+                    {
+                      id: 'doc-ins',
+                      docType: 'vehicle_insurance' as const,
+                      label: 'Vehicle Insurance (Optional)',
+                      value: insuranceFile,
+                      setter: setInsuranceFile,
+                      accept: '.jpg,.jpeg,.png,.webp,.pdf',
+                      hint: 'Active insurance certificate',
+                    },
+                  ]
+                ).map((doc) => (
                   <label
                     key={doc.id}
                     htmlFor={doc.id}
@@ -858,7 +1080,7 @@ export function PartnerRegistrationPage({
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-slate-900">{doc.label}</p>
                         <p className="text-xs text-slate-500 truncate">
-                          {doc.value || 'Tap to upload JPG, PNG, or PDF'}
+                          {doc.value || doc.hint}
                         </p>
                       </div>
                     </div>
@@ -868,9 +1090,9 @@ export function PartnerRegistrationPage({
                     <input
                       id={doc.id}
                       type="file"
-                      accept=".jpg,.jpeg,.png,.webp,.pdf"
+                      accept={doc.accept}
                       className="sr-only"
-                      onChange={(e) => handleFilePick(doc.setter, e)}
+                      onChange={(e) => handleFilePick(doc.docType, doc.setter, e)}
                     />
                   </label>
                 ))}
@@ -948,10 +1170,39 @@ export function PartnerRegistrationPage({
                     type="text"
                     value={vehicleNumber}
                     onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
-                    placeholder="KA01AB1234"
+                    placeholder="WB02AB1234"
                     maxLength={15}
                     className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono uppercase tracking-wider text-slate-950 focus:outline-none focus:border-emerald-600"
                   />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label htmlFor="reg-dl-num" className="block text-xs font-semibold text-slate-700">
+                      Driving Licence No. <span className="text-slate-400 font-normal">(Optional)</span>
+                    </label>
+                    <input
+                      id="reg-dl-num"
+                      type="text"
+                      value={dlNumber}
+                      onChange={(e) => setDlNumber(e.target.value.toUpperCase())}
+                      placeholder="WB0220210012345"
+                      maxLength={20}
+                      className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm font-mono uppercase text-slate-950 focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="reg-dl-exp" className="block text-xs font-semibold text-slate-700">
+                      DL Expiry Date
+                    </label>
+                    <input
+                      id="reg-dl-exp"
+                      type="date"
+                      value={dlExpiry}
+                      onChange={(e) => setDlExpiry(e.target.value)}
+                      className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm text-slate-950 focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -993,6 +1244,31 @@ export function PartnerRegistrationPage({
               </div>
 
               <div className="space-y-3.5">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setPayoutMethod('bank')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                      payoutMethod === 'bank'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                        : 'border-slate-200 bg-white text-slate-700'
+                    }`}
+                  >
+                    Bank Account
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPayoutMethod('upi')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                      payoutMethod === 'upi'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                        : 'border-slate-200 bg-white text-slate-700'
+                    }`}
+                  >
+                    UPI ID
+                  </button>
+                </div>
+
                 <div className="space-y-1.5">
                   <label htmlFor="bank-holder" className="block text-xs font-semibold text-slate-700">
                     Account Holder Name
@@ -1011,52 +1287,71 @@ export function PartnerRegistrationPage({
                   </div>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="bank-acc" className="block text-xs font-semibold text-slate-700">
-                    Bank Account Number
-                  </label>
-                  <input
-                    id="bank-acc"
-                    type="text"
-                    inputMode="numeric"
-                    value={bankAccountNumber}
-                    onChange={(e) => setBankAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 18))}
-                    placeholder="Enter 9–18 digit account number"
-                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-950 focus:outline-none focus:border-emerald-600"
-                  />
-                </div>
+                {payoutMethod === 'upi' ? (
+                  <div className="space-y-1.5">
+                    <label htmlFor="payout-upi" className="block text-xs font-semibold text-slate-700">
+                      UPI ID
+                    </label>
+                    <input
+                      id="payout-upi"
+                      type="text"
+                      value={upiId}
+                      onChange={(e) => setUpiId(e.target.value.trim().toLowerCase())}
+                      placeholder="name@okaxis"
+                      maxLength={120}
+                      className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono text-slate-950 focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-1.5">
+                      <label htmlFor="bank-acc" className="block text-xs font-semibold text-slate-700">
+                        Bank Account Number
+                      </label>
+                      <input
+                        id="bank-acc"
+                        type="text"
+                        inputMode="numeric"
+                        value={bankAccountNumber}
+                        onChange={(e) => setBankAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 18))}
+                        placeholder="Enter 9–18 digit account number"
+                        className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-950 focus:outline-none focus:border-emerald-600"
+                      />
+                    </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="bank-acc-confirm" className="block text-xs font-semibold text-slate-700">
-                    Confirm Account Number
-                  </label>
-                  <input
-                    id="bank-acc-confirm"
-                    type="text"
-                    inputMode="numeric"
-                    value={confirmAccountNumber}
-                    onChange={(e) =>
-                      setConfirmAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 18))
-                    }
-                    placeholder="Re-enter account number"
-                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-950 focus:outline-none focus:border-emerald-600"
-                  />
-                </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="bank-acc-confirm" className="block text-xs font-semibold text-slate-700">
+                        Confirm Account Number
+                      </label>
+                      <input
+                        id="bank-acc-confirm"
+                        type="text"
+                        inputMode="numeric"
+                        value={confirmAccountNumber}
+                        onChange={(e) =>
+                          setConfirmAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 18))
+                        }
+                        placeholder="Re-enter account number"
+                        className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-950 focus:outline-none focus:border-emerald-600"
+                      />
+                    </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="bank-ifsc" className="block text-xs font-semibold text-slate-700">
-                    IFSC Code
-                  </label>
-                  <input
-                    id="bank-ifsc"
-                    type="text"
-                    value={bankIfsc}
-                    onChange={(e) => setBankIfsc(e.target.value.toUpperCase().slice(0, 11))}
-                    placeholder="HDFC0001234"
-                    maxLength={11}
-                    className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono uppercase tracking-wider text-slate-950 focus:outline-none focus:border-emerald-600"
-                  />
-                </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="bank-ifsc" className="block text-xs font-semibold text-slate-700">
+                        IFSC Code
+                      </label>
+                      <input
+                        id="bank-ifsc"
+                        type="text"
+                        value={bankIfsc}
+                        onChange={(e) => setBankIfsc(e.target.value.toUpperCase().slice(0, 11))}
+                        placeholder="HDFC0001234"
+                        maxLength={11}
+                        className="w-full h-12 px-3.5 rounded-xl border border-slate-300 text-sm font-mono uppercase tracking-wider text-slate-950 focus:outline-none focus:border-emerald-600"
+                      />
+                    </div>
+                  </>
+                )}
               </div>
 
               {errorMsg && (

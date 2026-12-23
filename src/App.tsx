@@ -38,9 +38,21 @@ import {
 import { INITIAL_NOTIFICATIONS } from './components/profile/NotificationsPage';
 import { OrderWorkflowView } from './components/OrderWorkflowView';
 import { OnboardingFlow } from './components/OnboardingFlow';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { ConnectivityBanner } from './components/ConnectivityBanner';
+import { signOut } from 'firebase/auth';
 import { riderApi, ApiError, getRiderAccessToken } from './lib/apiClient';
-import { auth, formatDisplayPhone, getRiderProfileFromFirestore } from './lib/firebase';
+import { auth, formatDisplayPhone } from './lib/firebase';
+import {
+  buildLiveDailyHeaders,
+  buildNextPayoutLabel,
+  formatCurrencyInr,
+  formatPayoutDateIst,
+  formatPayoutStatusNotice,
+  type ApiEarningBucketItem,
+  type ApiPayoutItem,
+  type LiveDashboardKpis,
+  type LivePayoutAccountSummary,
+} from './lib/dashboardHydration';
 import {
   DEFAULT_PARTNER_SETTINGS,
   INITIAL_DELIVERED_HISTORY,
@@ -213,7 +225,7 @@ const SAMPLE_DAILY_TRANSACTIONS: DailyTransactionItem[] = [
   },
   {
     id: 'tx-2',
-    title: 'Pizza Hut',
+    title: 'SmartRun Electrical Hub — Salt Lake',
     orderId: 'Order #OD-4412',
     date: '06 Aug 2026',
     timestamp: '12:18 AM',
@@ -235,7 +247,7 @@ const SAMPLE_DAILY_TRANSACTIONS: DailyTransactionItem[] = [
   },
   {
     id: 'tx-4',
-    title: 'Burger King - Indiranagar',
+    title: 'SmartRun Express Hub — New Town',
     orderId: 'Order #OD-7821',
     date: '06 Aug 2026',
     timestamp: '10:45 PM',
@@ -249,7 +261,7 @@ const SAMPLE_DAILY_TRANSACTIONS: DailyTransactionItem[] = [
   },
   {
     id: 'tx-5',
-    title: 'KFC Express Delivery',
+    title: 'SmartRun Supply Hub — Park Street',
     orderId: 'Order #OD-8842',
     date: '06 Aug 2026',
     timestamp: '09:15 PM',
@@ -263,7 +275,7 @@ const SAMPLE_DAILY_TRANSACTIONS: DailyTransactionItem[] = [
   },
   {
     id: 'tx-6',
-    title: 'Dominos Pizza Hot & Fresh',
+    title: 'SmartRun Electrical Hub — Howrah',
     orderId: 'Order #OD-9923',
     date: '06 Aug 2026',
     timestamp: '08:45 PM',
@@ -1366,7 +1378,7 @@ export const SHIFT_TIME_SLOTS: ShiftTimeSlot[] = [
     period: 'morning',
     timeRange: '06:00 AM - 09:00 AM',
     duration: '3 hrs',
-    tag: 'Breakfast Shift',
+    tag: 'Morning Dispatch',
   },
   {
     id: 'morn-3',
@@ -1380,7 +1392,7 @@ export const SHIFT_TIME_SLOTS: ShiftTimeSlot[] = [
     period: 'morning',
     timeRange: '09:00 AM - 12:00 PM',
     duration: '3 hrs',
-    tag: 'Brunch & Quick Bites',
+    tag: 'Site Opening Shift',
   },
   // Afternoon (2 slots in strict ascending order)
   {
@@ -1388,14 +1400,14 @@ export const SHIFT_TIME_SLOTS: ShiftTimeSlot[] = [
     period: 'afternoon',
     timeRange: '12:00 PM - 03:00 PM',
     duration: '3 hrs',
-    tag: 'Lunch Rush',
+    tag: 'Midday Peak Shift',
   },
   {
     id: 'aft-2',
     period: 'afternoon',
     timeRange: '03:00 PM - 06:00 PM',
     duration: '3 hrs',
-    tag: 'Tea & Snacks Shift',
+    tag: 'Afternoon Hub Shift',
   },
   // Evening (3 slots in strict ascending order)
   {
@@ -1403,21 +1415,21 @@ export const SHIFT_TIME_SLOTS: ShiftTimeSlot[] = [
     period: 'evening',
     timeRange: '06:00 PM - 09:00 PM',
     duration: '3 hrs',
-    tag: 'Dinner Rush',
+    tag: 'Evening Peak Slot',
   },
   {
     id: 'eve-3',
     period: 'evening',
     timeRange: '07:00 PM - 11:00 PM',
     duration: '4 hrs',
-    tag: 'Evening Prime Slot',
+    tag: 'Evening Extended',
   },
   {
     id: 'eve-2',
     period: 'evening',
     timeRange: '09:00 PM - 12:00 AM',
     duration: '3 hrs',
-    tag: 'Late Night Delivery',
+    tag: 'Late Evening Dispatch',
   },
 ];
 
@@ -2155,10 +2167,23 @@ function navigateToPath(path: '/' | '/login' | '/register', replace = false): vo
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabType>('order');
-  const [isOnline, setIsOnline] = useState<boolean>(true);
+  const [isOnline, setIsOnline] = useState<boolean>(false);
   const [onlineStatusNotice, setOnlineStatusNotice] = useState<string | null>(null);
   const statusDebounceRef = useRef<number | null>(null);
   const statusAbortRef = useRef<AbortController | null>(null);
+  const hydrateAbortRef = useRef<AbortController | null>(null);
+  const [isNetworkOffline, setIsNetworkOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+  const [dashboardLoading, setDashboardLoading] = useState<boolean>(false);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [liveHydrationTick, setLiveHydrationTick] = useState<number>(0);
+  const [liveKpis, setLiveKpis] = useState<LiveDashboardKpis | null>(null);
+  const [livePayoutAccount, setLivePayoutAccount] = useState<LivePayoutAccountSummary | null>(null);
+  const [liveDailyItems, setLiveDailyItems] = useState<ApiEarningBucketItem[]>([]);
+  const [liveWeeklyItems, setLiveWeeklyItems] = useState<ApiEarningBucketItem[]>([]);
+  const [liveMonthlyItems, setLiveMonthlyItems] = useState<ApiEarningBucketItem[]>([]);
+  const [livePayouts, setLivePayouts] = useState<ApiPayoutItem[]>([]);
   const [orderCategory, setOrderCategory] = useState<OrderCategory>('new_order');
   const [orders, setOrders] = useState<Order[]>(INITIAL_ORDERS);
   const [activeOrdersCount, setActiveOrdersCount] = useState<number>(0);
@@ -2212,6 +2237,25 @@ export default function App() {
   };
 
   const handleToggleOnline = (nextOnline: boolean) => {
+    if (nextOnline && signedInRider) {
+      if (signedInRider.accountStatus === 'suspended') {
+        setIsOnline(false);
+        setOnlineStatusNotice(
+          signedInRider.suspendedReason ||
+            'Your partner account has been suspended. Contact support.'
+        );
+        return;
+      }
+      if (
+        signedInRider.accountStatus !== undefined &&
+        signedInRider.accountStatus !== 'approved'
+      ) {
+        setIsOnline(false);
+        setOnlineStatusNotice('KYC verification is required before going online.');
+        return;
+      }
+    }
+
     setIsOnline(nextOnline);
     setOnlineStatusNotice(null);
 
@@ -2259,37 +2303,46 @@ export default function App() {
   };
 
   useEffect(() => {
+    const handleOnline = () => {
+      setIsNetworkOffline(false);
+      if (getRiderAccessToken()) {
+        setLiveHydrationTick((t) => t + 1);
+      }
+    };
+    const handleOffline = () => setIsNetworkOffline(true);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
     return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       if (statusDebounceRef.current !== null) {
         window.clearTimeout(statusDebounceRef.current);
       }
       statusAbortRef.current?.abort();
+      hydrateAbortRef.current?.abort();
     };
   }, []);
 
   useEffect(() => {
     let active = true;
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (!active || !user) return;
-      try {
-        const profile = await getRiderProfileFromFirestore(user.uid);
-        if (!active) return;
-        const phone = formatDisplayPhone(profile?.phone || user.phoneNumber || '');
-        setSignedInRider((prev) =>
-          prev ?? {
-            id: user.uid,
-            name: profile?.name || user.displayName || 'Smartrun Partner',
-            phone,
-            kycStatus: profile?.kycStatus || 'pending',
-          }
-        );
-      } catch {
-        // Keep current state if Firestore read fails during background restore
-      }
-    });
+    const restoreSession = async () => {
+      const partner = await riderApi.refreshSession();
+      if (!active || !partner) return;
+      setSignedInRider({
+        id: partner.id,
+        name: partner.name,
+        phone: formatDisplayPhone(partner.phone),
+        kycStatus: partner.kyc_status,
+        accountStatus: partner.account_status,
+        suspendedReason: partner.suspended_reason ?? undefined,
+        email: partner.email ?? undefined,
+        address: partner.address ?? undefined,
+      });
+      setIsOnline(partner.account_status === 'approved' && Boolean(partner.is_online));
+    };
+    void restoreSession();
     return () => {
       active = false;
-      unsubscribe();
     };
   }, []);
 
@@ -2322,6 +2375,10 @@ export default function App() {
   const handleLoginSuccess = (rider: SignedInRider) => {
     markOnboardingSeen();
     setSignedInRider(rider);
+    setIsOnline(false);
+    setSelectedDayIndex(0);
+    setCompletedDeliveries([]);
+    setBookedSlotsByDate({});
     setIsOnboardingOpen(false);
     setIsLoginPageOpen(false);
     setIsRegisterPageOpen(false);
@@ -2331,21 +2388,36 @@ export default function App() {
     showProfileToast(`Signed in as ${rider.name}`);
   };
 
-  const handleConfirmSignOut = () => {
-    riderApi.logout();
-    void signOut(auth).catch(() => {});
+  const resetSignedOutState = () => {
     setIsOnline(false);
     setSignedInRider(null);
+    setSelectedDayIndex(0);
+    setLiveKpis(null);
+    setLivePayoutAccount(null);
+    setLiveDailyItems([]);
+    setLiveWeeklyItems([]);
+    setLiveMonthlyItems([]);
+    setLivePayouts([]);
+    setDashboardError(null);
+    setDashboardLoading(false);
+    setCompletedDeliveries(INITIAL_DELIVERED_HISTORY);
+    setBookedSlotsByDate({
+      [upcoming5ShiftDays[0]?.id || '']: ['morn-1'],
+    });
     setProfileSubPage('main');
+  };
+
+  const handleConfirmSignOut = () => {
+    void riderApi.logoutServer();
+    void signOut(auth).catch(() => {});
+    resetSignedOutState();
     showProfileToast('Signed out successfully');
   };
 
   const handleConfirmDeleteAccount = () => {
-    riderApi.logout();
+    void riderApi.logoutServer();
     void signOut(auth).catch(() => {});
-    setIsOnline(false);
-    setSignedInRider(null);
-    setProfileSubPage('main');
+    resetSignedOutState();
     showProfileToast('Account deletion submitted and signed out');
   };
 
@@ -2436,13 +2508,131 @@ export default function App() {
     }, 3500);
   };
 
-  const currentDay = dailyHeaderData[selectedDayIndex] || dailyHeaderData[0];
-  const currentPeriodList =
-    earningPeriod === 'daily'
+  // Hydrate live dashboard, earnings, payouts, and shifts whenever a verified rider signs in
+  useEffect(() => {
+    const riderId = signedInRider?.id;
+    if (!riderId || !getRiderAccessToken()) return;
+
+    hydrateAbortRef.current?.abort();
+    const controller = new AbortController();
+    hydrateAbortRef.current = controller;
+
+    const fromDate = upcoming5ShiftDays[0]?.id;
+    const toDate = upcoming5ShiftDays[upcoming5ShiftDays.length - 1]?.id;
+
+    setDashboardLoading(true);
+    setDashboardError(null);
+    setCompletedDeliveries([]);
+    setBookedSlotsByDate({});
+
+    const runHydration = async () => {
+      const results = await Promise.allSettled([
+        riderApi.getDashboardSummary(controller.signal),
+        riderApi.getEarnings('daily', controller.signal),
+        riderApi.getEarnings('week', controller.signal),
+        riderApi.getEarnings('month', controller.signal),
+        riderApi.getPayouts(controller.signal),
+        riderApi.getShifts(fromDate, toDate, controller.signal),
+      ]);
+      if (controller.signal.aborted) return;
+
+      const [dashRes, dailyRes, weekRes, monthRes, payoutRes, shiftsRes] = results;
+      let failedCount = 0;
+
+      if (dashRes.status === 'fulfilled') {
+        const dash = dashRes.value;
+        setLiveKpis(dash.kpis);
+        setLivePayoutAccount(dash.payoutAccount);
+        setSignedInRider((prev) =>
+          prev
+            ? {
+                ...prev,
+                name: dash.partner.name,
+                phone: formatDisplayPhone(dash.partner.phone),
+                kycStatus: dash.partner.kyc_status,
+                accountStatus: dash.partner.account_status,
+                suspendedReason: dash.partner.suspended_reason ?? undefined,
+                email: dash.partner.email ?? undefined,
+                address: dash.partner.address ?? undefined,
+              }
+            : prev
+        );
+        setIsOnline(dash.partner.account_status === 'approved' && Boolean(dash.partner.is_online));
+      } else {
+        failedCount += 1;
+      }
+
+      if (dailyRes.status === 'fulfilled') {
+        setLiveDailyItems(dailyRes.value.items);
+      } else {
+        failedCount += 1;
+      }
+
+      if (weekRes.status === 'fulfilled') {
+        setLiveWeeklyItems(weekRes.value.items);
+      } else {
+        failedCount += 1;
+      }
+
+      if (monthRes.status === 'fulfilled') {
+        setLiveMonthlyItems(monthRes.value.items);
+      } else {
+        failedCount += 1;
+      }
+
+      if (payoutRes.status === 'fulfilled') {
+        setLivePayouts(payoutRes.value.payouts);
+      } else {
+        failedCount += 1;
+      }
+
+      if (shiftsRes.status === 'fulfilled') {
+        setBookedSlotsByDate(shiftsRes.value.bookedSlotsByDate || {});
+      } else {
+        failedCount += 1;
+      }
+
+      if (failedCount > 0) {
+        setDashboardError(
+          failedCount === results.length
+            ? 'Unable to load live partner data right now. Please retry.'
+            : 'Some live dashboard sections could not refresh. Please retry.'
+        );
+      }
+      setDashboardLoading(false);
+    };
+
+    void runHydration();
+    return () => {
+      controller.abort();
+    };
+  }, [signedInRider?.id, liveHydrationTick, upcoming5ShiftDays]);
+
+  const effectiveDailyHeaders = useMemo(
+    () => (signedInRider ? buildLiveDailyHeaders(liveDailyItems) : dailyHeaderData),
+    [signedInRider, liveDailyItems, dailyHeaderData]
+  );
+
+  const currentDay = effectiveDailyHeaders[selectedDayIndex] || effectiveDailyHeaders[0];
+  const currentPeriodList = signedInRider
+    ? earningPeriod === 'daily'
+      ? liveDailyItems
+      : earningPeriod === 'week'
+        ? liveWeeklyItems
+        : liveMonthlyItems
+    : earningPeriod === 'daily'
       ? DAILY_EARNINGS
       : earningPeriod === 'week'
         ? WEEKLY_EARNINGS
         : MONTHLY_EARNINGS;
+  const weeklyOrdersCountLive = useMemo(
+    () => liveWeeklyItems[0]?.ordersCount ?? liveKpis?.todayDeliveries ?? 0,
+    [liveWeeklyItems, liveKpis]
+  );
+  const nextPayoutLabelLive = useMemo(
+    () => buildNextPayoutLabel(livePayouts),
+    [livePayouts]
+  );
 
   const getEarningHeaderTitle = () => {
     switch (earningSubPage) {
@@ -2795,6 +2985,13 @@ export default function App() {
         onTouchEnd={activeTab === 'order' ? handleTouchEnd : undefined}
         className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 pb-24"
       >
+        <ConnectivityBanner
+          isOffline={isNetworkOffline}
+          errorMessage={signedInRider ? dashboardError : null}
+          isRetrying={dashboardLoading}
+          onRetry={signedInRider ? () => setLiveHydrationTick((t) => t + 1) : undefined}
+        />
+
         {/* Order Page: Full Flowchart Delivery Lifecycle & Delivery History */}
         {activeTab === 'order' && (
           <OrderWorkflowView
@@ -2851,6 +3048,13 @@ export default function App() {
                 prev.map((n) => (n.id === id ? { ...n, unread: false } : n))
               )
             }
+            dashboardKpis={liveKpis}
+            weeklyOrdersCount={weeklyOrdersCountLive}
+            nextPayoutLabel={nextPayoutLabelLive}
+            payoutAccount={livePayoutAccount}
+            dashboardLoading={dashboardLoading}
+            dashboardError={dashboardError}
+            onRetryDashboard={() => setLiveHydrationTick((t) => t + 1)}
           />
         )}
 
@@ -2917,12 +3121,12 @@ export default function App() {
                 date={currentDay.date}
                 totalAmount={currentDay.total}
                 dutyHours={currentDay.duty}
-                orderEarnings={currentDay.basePay ?? 50}
-                customerTips={currentDay.tips ?? 1020}
-                adjustments={currentDay.adjustments ?? -62}
+                orderEarnings={currentDay.basePay ?? 0}
+                customerTips={currentDay.tips ?? 0}
+                adjustments={currentDay.adjustments ?? 0}
                 filter={dailyTransactionFilter}
                 onFilterChange={setDailyTransactionFilter}
-                transactions={dailyTransactions}
+                transactions={signedInRider ? [] : dailyTransactions}
               />
             )}
 
@@ -2939,52 +3143,93 @@ export default function App() {
                     </h2>
                   </div>
 
-                  <div className="space-y-3">
-                    <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/80 flex items-center justify-between">
-                      <div>
-                        <span className="text-sm font-black text-slate-900 block">
-                          ₹7,650.00
-                        </span>
-                        <span className="text-[11px] font-bold text-slate-500 uppercase block mt-0.5">
-                          TRANSFER DATE: 04 AUG 2026 • REF: #TXN-994102
+                  {signedInRider ? (
+                    dashboardLoading ? (
+                      <div className="space-y-3">
+                        <div className="h-16 rounded-2xl bg-slate-100 animate-pulse" />
+                        <div className="h-16 rounded-2xl bg-slate-100 animate-pulse" />
+                      </div>
+                    ) : livePayouts.length === 0 ? (
+                      <div className="p-6 rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 text-center">
+                        <span className="text-xs font-extrabold text-slate-500 uppercase block">
+                          NO PAYOUTS TRANSFERRED YET
                         </span>
                       </div>
-                      <span className="text-[10px] font-black text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-full uppercase">
-                        SETTLED
-                      </span>
-                    </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {livePayouts.map((payout) => (
+                          <div
+                            key={payout.id}
+                            className="p-4 rounded-2xl border border-slate-100 bg-slate-50/80 flex items-center justify-between gap-3"
+                          >
+                            <div>
+                              <span className="text-sm font-black text-slate-900 block">
+                                {formatCurrencyInr(payout.amount)}
+                              </span>
+                              <span className="text-[11px] font-bold text-slate-500 uppercase block mt-0.5">
+                                {formatPayoutDateIst(payout.paidAt || payout.createdAt)}
+                                {payout.referenceId ? ` • REF: #${payout.referenceId}` : ''}
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-black text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-full uppercase shrink-0">
+                              {payout.status.toUpperCase()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/80 flex items-center justify-between">
+                        <div>
+                          <span className="text-sm font-black text-slate-900 block">
+                            ₹7,650.00
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-500 uppercase block mt-0.5">
+                            TRANSFER DATE: 04 AUG 2026 • REF: #TXN-994102
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-black text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-full uppercase">
+                          SETTLED
+                        </span>
+                      </div>
 
-                    <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/80 flex items-center justify-between">
-                      <div>
-                        <span className="text-sm font-black text-slate-900 block">
-                          ₹8,420.00
-                        </span>
-                        <span className="text-[11px] font-bold text-slate-500 uppercase block mt-0.5">
-                          TRANSFER DATE: 28 JUL 2026 • REF: #TXN-881294
+                      <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/80 flex items-center justify-between">
+                        <div>
+                          <span className="text-sm font-black text-slate-900 block">
+                            ₹8,420.00
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-500 uppercase block mt-0.5">
+                            TRANSFER DATE: 28 JUL 2026 • REF: #TXN-881294
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-black text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-full uppercase">
+                          SETTLED
                         </span>
                       </div>
-                      <span className="text-[10px] font-black text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-full uppercase">
-                        SETTLED
-                      </span>
-                    </div>
 
-                    <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/80 flex items-center justify-between">
-                      <div>
-                        <span className="text-sm font-black text-slate-900 block">
-                          ₹6,190.00
-                        </span>
-                        <span className="text-[11px] font-bold text-slate-500 uppercase block mt-0.5">
-                          TRANSFER DATE: 21 JUL 2026 • REF: #TXN-773418
+                      <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/80 flex items-center justify-between">
+                        <div>
+                          <span className="text-sm font-black text-slate-900 block">
+                            ₹6,190.00
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-500 uppercase block mt-0.5">
+                            TRANSFER DATE: 21 JUL 2026 • REF: #TXN-773418
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-black text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-full uppercase">
+                          SETTLED
                         </span>
                       </div>
-                      <span className="text-[10px] font-black text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-full uppercase">
-                        SETTLED
-                      </span>
                     </div>
-                  </div>
+                  )}
 
                   <div className="bg-slate-50 border border-slate-200/60 rounded-2xl p-3.5 text-[11px] font-bold text-slate-500 uppercase text-center">
-                    TRANSFERRED AUTOMATICALLY EVERY TUESDAY TO HDFC BANK (•••• 4819)
+                    {signedInRider
+                      ? livePayoutAccount
+                        ? `TRANSFERRED AUTOMATICALLY EVERY TUESDAY TO ${livePayoutAccount.method.toUpperCase()} (${livePayoutAccount.masked})`
+                        : 'LINK A BANK ACCOUNT OR UPI ID TO RECEIVE WEEKLY TUESDAY SETTLEMENTS'
+                      : 'DEMO PREVIEW · SIGN IN TO VIEW REAL SETTLEMENT TRANSFERS'}
                   </div>
                 </div>
               </div>
@@ -2997,12 +3242,12 @@ export default function App() {
                   date={selectedDayFromWeek.title}
                   totalAmount={selectedDayFromWeek.amount}
                   dutyHours={selectedDayFromWeek.dutyHours}
-                  orderEarnings={selectedDayFromWeek.basePay ?? 50}
-                  customerTips={selectedDayFromWeek.tips ?? 1020}
-                  adjustments={selectedDayFromWeek.adjustments ?? -62}
+                  orderEarnings={selectedDayFromWeek.basePay ?? 0}
+                  customerTips={selectedDayFromWeek.tips ?? 0}
+                  adjustments={selectedDayFromWeek.adjustments ?? 0}
                   filter={dailyTransactionFilter}
                   onFilterChange={setDailyTransactionFilter}
-                  transactions={dailyTransactions}
+                  transactions={signedInRider ? [] : dailyTransactions}
                 />
               ) : selectedWeekFromMonth ? (
                 <WeekEarningsInsideView
@@ -3011,7 +3256,7 @@ export default function App() {
                   dutyHours={selectedWeekFromMonth.dutyHours}
                   orderEarnings={selectedWeekFromMonth.basePay}
                   customerTips={selectedWeekFromMonth.tips}
-                  adjustments={selectedWeekFromMonth.adjustments ?? -62}
+                  adjustments={selectedWeekFromMonth.adjustments ?? 0}
                   payout={selectedWeekFromMonth.payout ?? 0}
                   days={selectedWeekFromMonth.days}
                   onSelectDay={(day) => setSelectedDayFromWeek(day)}
@@ -3023,10 +3268,10 @@ export default function App() {
                   dutyHours={selectedEarningDetail.dutyHours}
                   orderEarnings={selectedEarningDetail.basePay}
                   customerTips={selectedEarningDetail.tips}
-                  adjustments={selectedEarningDetail.adjustments ?? -62}
+                  adjustments={selectedEarningDetail.adjustments ?? 0}
                   filter={dailyTransactionFilter}
                   onFilterChange={setDailyTransactionFilter}
-                  transactions={dailyTransactions}
+                  transactions={signedInRider ? [] : dailyTransactions}
                 />
               ) : selectedEarningDetail.id.startsWith('w-') || earningPeriod === 'week' ? (
                 <WeekEarningsInsideView
@@ -3035,7 +3280,7 @@ export default function App() {
                   dutyHours={selectedEarningDetail.dutyHours}
                   orderEarnings={selectedEarningDetail.basePay}
                   customerTips={selectedEarningDetail.tips}
-                  adjustments={selectedEarningDetail.adjustments ?? -62}
+                  adjustments={selectedEarningDetail.adjustments ?? 0}
                   payout={selectedEarningDetail.payout ?? 0}
                   days={selectedEarningDetail.days}
                   onSelectDay={(day) => setSelectedDayFromWeek(day)}
@@ -3047,7 +3292,7 @@ export default function App() {
                   dutyHours={selectedEarningDetail.dutyHours}
                   orderEarnings={selectedEarningDetail.basePay}
                   customerTips={selectedEarningDetail.tips}
-                  adjustments={selectedEarningDetail.adjustments ?? -62}
+                  adjustments={selectedEarningDetail.adjustments ?? 0}
                   payout={selectedEarningDetail.payout ?? 0}
                   weeks={selectedEarningDetail.weeks}
                   onSelectWeek={(week) => setSelectedWeekFromMonth(week)}
@@ -3098,10 +3343,10 @@ export default function App() {
                         type="button"
                         onClick={() =>
                           setSelectedDayIndex((prev) =>
-                            Math.min(prev + 1, dailyHeaderData.length - 1)
+                            Math.min(prev + 1, effectiveDailyHeaders.length - 1)
                           )
                         }
-                        disabled={selectedDayIndex >= dailyHeaderData.length - 1}
+                        disabled={selectedDayIndex >= effectiveDailyHeaders.length - 1}
                         aria-label="Previous day"
                         className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-30 disabled:pointer-events-none transition cursor-pointer"
                       >
@@ -3170,7 +3415,9 @@ export default function App() {
                 {/* 3. Payout Status Notice Card */}
                 <div className="bg-white rounded-2xl border border-slate-200/80 p-4 text-center shadow-xs space-y-2.5">
                   <p className="text-xs font-bold text-slate-500 uppercase tracking-tight">
-                    NO PAYOUT TRANSFERRED DUE TO NO EARNINGS
+                    {signedInRider
+                      ? formatPayoutStatusNotice(livePayouts, livePayoutAccount)
+                      : 'NO PAYOUT TRANSFERRED DUE TO NO EARNINGS'}
                   </p>
                   <div className="border-b border-dashed border-slate-100" />
                   <button
@@ -3217,35 +3464,48 @@ export default function App() {
                   {/* List Items touching both sides of phone screen */}
                   <div className="-mx-4 sm:-mx-6 lg:-mx-8 divide-y divide-slate-100 bg-white border-b border-slate-200/80">
                     <div className="max-w-xl mx-auto divide-y divide-slate-100">
-                      {currentPeriodList.map((item) => (
-                        <div
-                          key={item.id}
-                          onClick={() => {
-                            setSelectedDayFromWeek(null);
-                            setSelectedWeekFromMonth(null);
-                            setSelectedEarningDetail(item);
-                            setEarningSubPage('detail_item');
-                          }}
-                          className="px-4 sm:px-6 py-4 flex items-center justify-between hover:bg-slate-50/90 active:bg-slate-100/80 transition cursor-pointer group"
-                        >
-                          <div>
-                            <span className="text-xs sm:text-sm font-black text-slate-800 uppercase block tracking-wide group-hover:text-slate-900 transition-colors">
-                              {item.title}
-                            </span>
-                            <span className="text-[11px] text-black font-normal uppercase tracking-tight block mt-0.5">
-                              {item.subtitle}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <span className="text-sm sm:text-base font-black text-slate-900 tracking-tight">
-                              ₹{item.amount.toLocaleString('en-IN')}
-                            </span>
-                            <div className="w-6 h-6 rounded-full flex items-center justify-center text-orange-500 group-hover:translate-x-1 transition-transform">
-                              <ChevronRight className="w-4 h-4 stroke-[2.5]" />
+                      {signedInRider && dashboardLoading ? (
+                        <div className="p-4 space-y-3">
+                          <div className="h-12 rounded-xl bg-slate-100 animate-pulse" />
+                          <div className="h-12 rounded-xl bg-slate-100 animate-pulse" />
+                        </div>
+                      ) : currentPeriodList.length === 0 ? (
+                        <div className="px-4 py-8 text-center">
+                          <span className="text-xs font-extrabold text-slate-500 uppercase tracking-wide block">
+                            NO EARNINGS RECORDED YET FOR THIS PERIOD
+                          </span>
+                        </div>
+                      ) : (
+                        currentPeriodList.map((item) => (
+                          <div
+                            key={item.id}
+                            onClick={() => {
+                              setSelectedDayFromWeek(null);
+                              setSelectedWeekFromMonth(null);
+                              setSelectedEarningDetail(item);
+                              setEarningSubPage('detail_item');
+                            }}
+                            className="px-4 sm:px-6 py-4 flex items-center justify-between hover:bg-slate-50/90 active:bg-slate-100/80 transition cursor-pointer group"
+                          >
+                            <div>
+                              <span className="text-xs sm:text-sm font-black text-slate-800 uppercase block tracking-wide group-hover:text-slate-900 transition-colors">
+                                {item.title}
+                              </span>
+                              <span className="text-[11px] text-black font-normal uppercase tracking-tight block mt-0.5">
+                                {item.subtitle}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm sm:text-base font-black text-slate-900 tracking-tight">
+                                ₹{item.amount.toLocaleString('en-IN')}
+                              </span>
+                              <div className="w-6 h-6 rounded-full flex items-center justify-center text-orange-500 group-hover:translate-x-1 transition-transform">
+                                <ChevronRight className="w-4 h-4 stroke-[2.5]" />
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      ))}
+                        ))
+                      )}
                     </div>
                   </div>
                 </div>

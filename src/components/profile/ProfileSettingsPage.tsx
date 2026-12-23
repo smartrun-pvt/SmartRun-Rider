@@ -4,6 +4,7 @@ import {
   DEFAULT_PARTNER_SETTINGS,
   type PartnerAppSettings,
 } from '../../lib/deliveryWorkflow';
+import { PARTNER_LANGUAGE_OPTIONS } from '../../lib/kolkataHubs';
 
 interface ProfileSettingsPageProps {
   settings?: PartnerAppSettings;
@@ -201,9 +202,11 @@ export function ProfileSettingsPage({
             }
             className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:border-slate-400"
           >
-            <option value="en">English</option>
-            <option value="hi">Hindi (हिन्दी)</option>
-            <option value="kn">Kannada (ಕನ್ನಡ)</option>
+            {PARTNER_LANGUAGE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
           </select>
         </div>
       </div>

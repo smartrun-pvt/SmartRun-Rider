@@ -67,42 +67,146 @@ const safeDocumentNameSchema = z
   .max(120)
   .regex(/^[a-zA-Z0-9._\-\s]+$/, 'Invalid document filename');
 
-export const partnerRegisterBodySchema = z.object({
-  fullName: z.string().trim().min(2, 'Full name is required').max(100),
-  phone: z
-    .string()
-    .trim()
-    .transform((v) => v.replace(/[\s()-]/g, ''))
-    .refine(
-      (v) => /^(\+91)?[6-9]\d{9}$/.test(v),
-      'Enter a valid 10-digit Indian mobile number'
-    ),
-  email: z.string().trim().email('Enter a valid email address').max(160),
-  vehicleType: z.enum(['bike', 'scooter', 'ev', 'three_wheeler']),
-  vehicleNumber: z
-    .string()
-    .trim()
-    .transform((v) => v.toUpperCase().replace(/[\s-]/g, ''))
-    .refine(
-      (v) => /^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}$/.test(v),
-      'Enter a valid Indian vehicle registration number (e.g. KA01AB1234)'
-    ),
-  documents: z.object({
-    aadhaarFile: safeDocumentNameSchema,
-    panFile: safeDocumentNameSchema,
-    licenseFile: safeDocumentNameSchema,
-  }),
-  bankAccountHolder: z.string().trim().min(2, 'Account holder name is required').max(100),
-  bankAccountNumber: z
-    .string()
-    .trim()
-    .regex(/^\d{9,18}$/, 'Account number must be 9 to 18 digits'),
-  bankIfsc: z
-    .string()
-    .trim()
-    .transform((v) => v.toUpperCase())
-    .refine((v) => /^[A-Z]{4}0[A-Z0-9]{6}$/.test(v), 'Enter a valid 11-character IFSC code'),
+const safeOptionalStorageKeySchema = z
+  .string()
+  .trim()
+  .max(200)
+  .regex(
+    /^[a-zA-Z0-9_-]+\/(aadhaar|pan|driving_license|vehicle_rc|vehicle_insurance|profile_photo)_[a-f0-9-]+\.(jpg|png|webp|pdf)$/,
+    'Invalid document storage key'
+  )
+  .optional();
+
+export const kycDocTypeSchema = z.enum([
+  'aadhaar',
+  'pan',
+  'driving_license',
+  'vehicle_rc',
+  'vehicle_insurance',
+  'profile_photo',
+]);
+
+export const kycUploadUrlBodySchema = z.object({
+  docType: kycDocTypeSchema,
+  mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']),
+  fileSizeBytes: z.number().int().min(1).max(5 * 1024 * 1024),
+  idToken: z.string().trim().min(20).max(4096).optional(),
 });
+
+export const partnerRegisterBodySchema = z
+  .object({
+    fullName: z.string().trim().min(2, 'Full name is required').max(100),
+    phone: z
+      .string()
+      .trim()
+      .transform((v) => v.replace(/[\s()-]/g, ''))
+      .refine(
+        (v) => /^(\+91)?[6-9]\d{9}$/.test(v),
+        'Enter a valid 10-digit Indian mobile number'
+      ),
+    email: z.string().trim().email('Enter a valid email address').max(160),
+    address: z.string().trim().min(5, 'Enter your residential address').max(300).optional(),
+    emergencyContactName: z.string().trim().min(2).max(100).optional(),
+    emergencyContactPhone: z
+      .string()
+      .trim()
+      .transform((v) => v.replace(/[\s()-]/g, ''))
+      .refine(
+        (v) => !v || /^(\+91)?[6-9]\d{9}$/.test(v),
+        'Enter a valid 10-digit emergency mobile number'
+      )
+      .optional(),
+    hubZone: z
+      .enum(['kolkata_salt_lake', 'kolkata_new_town', 'kolkata_park_street', 'howrah'])
+      .optional(),
+    dlNumber: z
+      .string()
+      .trim()
+      .transform((v) => v.toUpperCase().replace(/[\s-]/g, ''))
+      .refine((v) => !v || /^[A-Z0-9]{8,20}$/.test(v), 'Enter a valid driving licence number')
+      .optional(),
+    dlExpiry: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'DL expiry must be YYYY-MM-DD')
+      .optional(),
+    profilePhotoKey: safeOptionalStorageKeySchema,
+    vehicleType: z.enum(['bike', 'scooter', 'ev', 'three_wheeler']),
+    vehicleNumber: z
+      .string()
+      .trim()
+      .transform((v) => v.toUpperCase().replace(/[\s-]/g, ''))
+      .refine(
+        (v) => /^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}$/.test(v),
+        'Enter a valid Indian vehicle registration number (e.g. WB02AB1234)'
+      ),
+    documents: z.object({
+      aadhaarFile: safeDocumentNameSchema,
+      panFile: safeDocumentNameSchema,
+      licenseFile: safeDocumentNameSchema,
+      rcFile: safeDocumentNameSchema.optional(),
+      insuranceFile: safeDocumentNameSchema.optional(),
+      aadhaarKey: safeOptionalStorageKeySchema,
+      panKey: safeOptionalStorageKeySchema,
+      licenseKey: safeOptionalStorageKeySchema,
+      rcKey: safeOptionalStorageKeySchema,
+      insuranceKey: safeOptionalStorageKeySchema,
+      aadhaarMime: z.enum(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']).optional(),
+      panMime: z.enum(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']).optional(),
+      licenseMime: z.enum(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']).optional(),
+      aadhaarSize: z.number().int().min(1).max(5 * 1024 * 1024).optional(),
+      panSize: z.number().int().min(1).max(5 * 1024 * 1024).optional(),
+      licenseSize: z.number().int().min(1).max(5 * 1024 * 1024).optional(),
+    }),
+    payoutMethod: z.enum(['bank', 'upi']).default('bank'),
+    bankAccountHolder: z.string().trim().min(2, 'Account holder name is required').max(100),
+    bankAccountNumber: z
+      .string()
+      .trim()
+      .regex(/^\d{9,18}$/, 'Account number must be 9 to 18 digits')
+      .optional(),
+    bankIfsc: z
+      .string()
+      .trim()
+      .transform((v) => v.toUpperCase())
+      .refine(
+        (v) => !v || /^[A-Z]{4}0[A-Z0-9]{6}$/.test(v),
+        'Enter a valid 11-character IFSC code'
+      )
+      .optional(),
+    upiId: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9._-]{2,256}@[a-z]{2,64}$/, 'Enter a valid UPI ID (e.g. name@okaxis)')
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.payoutMethod === 'upi') {
+      if (!data.upiId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['upiId'],
+          message: 'UPI ID is required when UPI payout is selected',
+        });
+      }
+      return;
+    }
+    if (!data.bankAccountNumber) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['bankAccountNumber'],
+        message: 'Bank account number is required',
+      });
+    }
+    if (!data.bankIfsc) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['bankIfsc'],
+        message: 'IFSC code is required',
+      });
+    }
+  });
 
 export const deliverOrderBodySchema = z.object({
   otp: z

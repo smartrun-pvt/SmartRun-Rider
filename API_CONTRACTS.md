@@ -17,17 +17,17 @@
 
 ---
 
-## 2. Rider Phone OTP Login
+## 2. Rider Phone OTP Login & Session Cookies
 - **Endpoint:** `POST /api/auth/login`
 - **Auth:** Public (rate-limited: 15 req / 15 min per IP)
 - **Request Body (Zod):** `{ "idToken": "<firebase-phone-id-token>" }`
-- **Response `200 OK`:**
+- **Response `200 OK`:** Sets `HttpOnly` cookie `smartrun_refresh` (`Path=/api/auth`; `Secure; SameSite=None; Partitioned` on HTTPS/prod, `SameSite=Lax` on plain `http://localhost` dev). Returns `refresh_token: ""` in JSON body.
 ```json
 {
   "success": true,
   "session": {
     "access_token": "<supabase-jwt>",
-    "refresh_token": "<supabase-refresh-token>",
+    "refresh_token": "",
     "expires_in": 3600,
     "expires_at": 1796454000,
     "token_type": "bearer"
@@ -39,12 +39,24 @@
     "phone": "+919876543210",
     "email": null,
     "kyc_status": "verified",
+    "account_status": "approved",
+    "suspended_reason": null,
     "is_online": false,
     "is_active": true
   }
 }
 ```
-- **Error `403 Forbidden`:** `{ "success": false, "error": "Not registered, contact support" }`
+- **Error `403 Forbidden` (suspended):** `{ "success": false, "account_status": "suspended", "suspended_reason": "...", "error": "Account suspended..." }`
+- **Error `403 Forbidden` (not registered / pending / rejected):** `{ "success": false, "error": "..." }`
+
+### `POST /api/auth/refresh`
+- **Auth:** `smartrun_refresh` `HttpOnly` cookie + CSRF guard (`Origin` allowlist or `X-Requested-With: SmartRunRider`).
+- **Response `200 OK`:** Rotates `smartrun_refresh` cookie and returns `{ "success": true, "session": { ... }, "user": { ... }, "partner": { ... } }`.
+- **Errors:** `403` untrusted origin / suspended account; `401` missing or expired refresh cookie.
+
+### `POST /api/auth/logout`
+- **Auth:** CSRF guard (`Origin` allowlist or `X-Requested-With: SmartRunRider`).
+- **Response `200 OK`:** Clears `smartrun_refresh` cookie (`Max-Age=0`) and returns `{ "success": true }`.
 
 ---
 
@@ -58,6 +70,26 @@
   "success": true,
   "partner": { "id": "ptr_9921448", "name": "Rider Name", "kyc_status": "verified", "is_online": true },
   "kyc_status": "verified"
+}
+```
+
+### `GET /api/partner/dashboard`
+- **Purpose:** Single round-trip live dashboard hydration (IST-scoped KPIs + masked payout account summary; never returns encrypted/raw bank or UPI numbers).
+- **Response `200 OK`:**
+```json
+{
+  "success": true,
+  "partner": { "id": "ptr_9921448", "name": "Rider Name", "kyc_status": "verified", "account_status": "approved", "is_online": false },
+  "kpis": {
+    "todayDeliveries": 3,
+    "pendingDeliveries": 1,
+    "totalDeliveries": 42,
+    "todayEarnings": 460,
+    "weeklyEarnings": 3240,
+    "rating": 4.9
+  },
+  "payoutAccount": { "method": "bank", "holder": "Rider Name", "masked": "XXXX4321" },
+  "generatedAt": "2026-12-23T18:45:00.000Z"
 }
 ```
 
@@ -230,24 +262,44 @@
 
 ## 8. Partner Registration & Order Accept / Proof Extensions
 
+### `POST /api/partner/documents/upload-url` (Rate-Limited)
+- **Auth:** Rider Bearer JWT **or** Firebase Phone `idToken` in body (for new applicants mid-onboarding).
+- **Request Body (Zod):** `{ "docType": "aadhaar"|"pan"|"driving_license"|"vehicle_rc"|"vehicle_insurance"|"profile_photo", "mimeType": "image/jpeg"|"image/png"|"image/webp"|"application/pdf", "fileSizeBytes": 123456, "idToken": "<optional>" }`
+- **Response `200 OK`:** `{ "success": true, "storageKey": "<owner>/<docType>/<uuid>.<ext>", "uploadUrl": "<signed-put-url>", "expiresIn": 300 }`
+- **Errors:** `401` missing/invalid auth, `400` invalid MIME/size, `503` private `partner-kyc-docs` bucket unavailable.
+
 ### `POST /api/auth/register` (Rate-Limited, Public)
-- Submits a new rider onboarding application for Admin Verification (always forces `kyc_status: "pending"`, `is_active: false`, `is_online: false`).
+- Submits a new rider onboarding application for Admin Verification (always forces `kyc_status: "pending"`, `account_status: "pending"`, `is_active: false`, `is_online: false`). Persists `partner_documents` and AES-256-GCM encrypted `partner_payout_accounts` (bank or UPI) with rollback on insert failures.
 - **Request Body (Zod):**
 ```json
 {
   "fullName": "Arjun Sharma",
   "phone": "+919876543210",
   "email": "arjun.sharma@smartrun.in",
+  "address": "Sector V, Salt Lake, Kolkata",
+  "hubZone": "Salt Lake Sector V",
+  "emergencyContactName": "Riya Sharma",
+  "emergencyContactPhone": "+919830000000",
+  "dlNumber": "WB0220200012345",
+  "dlExpiry": "2030-05-12",
   "vehicleType": "bike",
-  "vehicleNumber": "KA01AB1234",
+  "vehicleNumber": "WB02AB1234",
   "documents": {
     "aadhaarFile": "aadhaar.pdf",
     "panFile": "pan.pdf",
-    "licenseFile": "license.pdf"
+    "licenseFile": "license.pdf",
+    "aadhaarStorageKey": "<optional>",
+    "panStorageKey": "<optional>",
+    "licenseStorageKey": "<optional>",
+    "vehicleRcStorageKey": "<optional>",
+    "vehicleInsuranceStorageKey": "<optional>",
+    "profilePhotoStorageKey": "<optional>"
   },
+  "payoutMethod": "bank",
   "bankAccountHolder": "Arjun Sharma",
   "bankAccountNumber": "123456789012",
-  "bankIfsc": "HDFC0001234"
+  "bankIfsc": "HDFC0001234",
+  "upiId": "<optional when payoutMethod is upi>"
 }
 ```
 - **Response `201 Created`:**
@@ -256,7 +308,10 @@
   "success": true,
   "applicationId": "partner_uuid",
   "kyc_status": "pending",
-  "submittedAt": "2026-12-14T09:20:00.000Z",
+  "account_status": "pending",
+  "payoutMasked": "XXXX9012",
+  "storagePersisted": true,
+  "submittedAt": "2026-12-23T18:00:00.000Z",
   "message": "Application submitted for admin verification."
 }
 ```

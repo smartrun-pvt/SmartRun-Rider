@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { createSupabaseAnonClient, createSupabaseUserClient, getSupabaseAdmin } from './supabase';
 import { ConfigError } from './env';
 import { logger } from './logger';
+import { resolvePartnerAccountStatus } from './partnerSecurity';
 import type { DeliveryPartnerRow } from './types';
 
 function extractBearerToken(authHeader: string | undefined): string | null {
@@ -17,7 +18,7 @@ function extractBearerToken(authHeader: string | undefined): string | null {
  * Middleware: requireRider
  * 1. Verifies the Bearer JWT using supabase.auth.getUser(token).
  * 2. Loads the corresponding delivery_partners row via auth_user_id.
- * 3. Rejects unregistered or inactive riders with 403.
+ * 3. Rejects unregistered, inactive, or suspended riders with 403.
  * 4. Attaches req.rider, req.accessToken, and req.supabaseUser (user-scoped client).
  */
 export async function requireRider(
@@ -67,7 +68,26 @@ export async function requireRider(
       return;
     }
 
-    if (!partner || partner.is_active === false) {
+    if (!partner) {
+      res.status(403).json({
+        success: false,
+        error: 'Not registered, contact support',
+      });
+      return;
+    }
+
+    const accountStatus = resolvePartnerAccountStatus(partner);
+    if (accountStatus === 'suspended') {
+      res.status(403).json({
+        success: false,
+        error: 'Your partner account has been suspended. Contact support.',
+        account_status: 'suspended',
+        suspended_reason: partner.suspended_reason ?? null,
+      });
+      return;
+    }
+
+    if (partner.is_active === false) {
       res.status(403).json({
         success: false,
         error: 'Not registered, contact support',

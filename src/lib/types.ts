@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 export type KycStatus = 'pending' | 'submitted' | 'verified' | 'rejected' | string;
+export type PartnerAccountStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
 
 export interface DeliveryPartnerRow {
   id: string;
@@ -12,6 +13,16 @@ export interface DeliveryPartnerRow {
   is_active: boolean;
   is_online: boolean;
   kyc_status: KycStatus;
+  account_status?: PartnerAccountStatus | string | null;
+  suspended_reason?: string | null;
+  rejection_reason?: string | null;
+  address?: string | null;
+  emergency_contact_name?: string | null;
+  emergency_contact_phone?: string | null;
+  hub_zone?: string | null;
+  dl_number?: string | null;
+  dl_expiry?: string | null;
+  profile_photo_key?: string | null;
   vehicle_type?: string | null;
   vehicle_number?: string | null;
   current_lat?: number | null;
@@ -28,6 +39,16 @@ export interface SanitizedPartnerProfile {
   phone: string;
   email: string | null;
   kyc_status: KycStatus;
+  account_status: PartnerAccountStatus;
+  suspended_reason: string | null;
+  rejection_reason: string | null;
+  address: string | null;
+  emergency_contact_name: string | null;
+  emergency_contact_phone: string | null;
+  hub_zone: string | null;
+  dl_number: string | null;
+  dl_expiry: string | null;
+  profile_photo_key: string | null;
   is_online: boolean;
   is_active: boolean;
   vehicle_type: string | null;

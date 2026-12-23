@@ -12,6 +12,8 @@ import type { PartnerRegistrationRecord } from '../PartnerRegistrationPage';
 interface DocumentsKycPageProps {
   isLoggedIn: boolean;
   kycStatus: 'pending' | 'verified' | 'rejected' | string;
+  accountStatus?: 'pending' | 'approved' | 'rejected' | 'suspended';
+  suspendedReason?: string;
   registrationRecord: PartnerRegistrationRecord | null;
   onStartRegistration: () => void;
 }
@@ -26,54 +28,67 @@ const VEHICLE_LABELS: Record<string, string> = {
 export function DocumentsKycPage({
   isLoggedIn,
   kycStatus,
+  accountStatus,
+  suspendedReason,
   registrationRecord,
   onStartRegistration,
 }: DocumentsKycPageProps) {
-  const effectiveStatus = registrationRecord?.kycStatus ?? (isLoggedIn ? kycStatus : 'pending');
+  const effectiveStatus =
+    accountStatus === 'suspended'
+      ? 'suspended'
+      : (registrationRecord?.kycStatus ?? (isLoggedIn ? kycStatus : 'pending'));
 
   const statusMeta =
-    effectiveStatus === 'verified'
+    effectiveStatus === 'suspended'
       ? {
-          label: 'Verified & Active',
-          note: 'Your KYC documents, vehicle, and bank details are approved.',
-          colorClass: 'text-emerald-700',
-          iconBg: 'bg-emerald-50 text-emerald-700',
-          Icon: CheckCircle2,
+          label: 'Account Suspended',
+          note:
+            suspendedReason ||
+            'Your partner account is suspended and cannot accept deliveries. Contact support for review.',
+          colorClass: 'text-red-700',
+          iconBg: 'bg-red-50 text-red-600',
+          Icon: AlertCircle,
         }
-      : effectiveStatus === 'rejected'
+      : effectiveStatus === 'verified'
         ? {
-            label: 'Verification Rejected',
-            note: 'Please re-submit clear copies of your KYC documents for approval.',
-            colorClass: 'text-red-700',
-            iconBg: 'bg-red-50 text-red-600',
-            Icon: AlertCircle,
+            label: 'Verified & Active',
+            note: 'Your KYC documents, vehicle, and payout details are approved.',
+            colorClass: 'text-emerald-700',
+            iconBg: 'bg-emerald-50 text-emerald-700',
+            Icon: CheckCircle2,
           }
-        : {
-            label: 'Pending Admin Verification',
-            note: 'Documents are under review. Going online unlocks once KYC is approved.',
-            colorClass: 'text-amber-700',
-            iconBg: 'bg-amber-50 text-amber-600',
-            Icon: Clock,
-          };
+        : effectiveStatus === 'rejected'
+          ? {
+              label: 'Verification Rejected',
+              note: 'Please re-submit clear copies of your KYC documents for approval.',
+              colorClass: 'text-red-700',
+              iconBg: 'bg-red-50 text-red-600',
+              Icon: AlertCircle,
+            }
+          : {
+              label: 'Pending Admin Verification',
+              note: 'Documents are under review. Going online unlocks once KYC is approved.',
+              colorClass: 'text-amber-700',
+              iconBg: 'bg-amber-50 text-amber-600',
+              Icon: Clock,
+            };
 
   const StatusIcon = statusMeta.Icon;
 
   const docs = registrationRecord?.documents ?? {
-    aadhaarFile: isLoggedIn ? 'aadhaar_verified.pdf' : 'Not uploaded',
-    panFile: isLoggedIn ? 'pan_verified.pdf' : 'Not uploaded',
-    licenseFile: isLoggedIn ? 'driving_license_verified.pdf' : 'Not uploaded',
+    aadhaarFile: 'Not uploaded',
+    panFile: 'Not uploaded',
+    licenseFile: 'Not uploaded',
   };
 
   const vehicleType = registrationRecord
     ? VEHICLE_LABELS[registrationRecord.vehicleType] ?? registrationRecord.vehicleType
-    : isLoggedIn
-      ? 'Motorbike'
-      : 'Not added';
-  const vehicleNumber = registrationRecord?.vehicleNumber ?? (isLoggedIn ? 'KA01AB4821' : '—');
+    : 'Not added';
+  const vehicleNumber = registrationRecord?.vehicleNumber ?? '—';
 
-  const bankHolder = registrationRecord?.bankAccountHolder ?? (isLoggedIn ? 'Smartrun Partner' : 'Not added');
-  const bankMasked = registrationRecord?.bankAccountMasked ?? (isLoggedIn ? '•••• •••• 4821' : '—');
-  const bankIfsc = registrationRecord?.bankIfsc ?? (isLoggedIn ? 'HDFC0001234' : '—');
+  const bankHolder = registrationRecord?.bankAccountHolder ?? 'Not added';
+  const bankMasked = registrationRecord?.bankAccountMasked ?? '—';
+  const bankIfsc = registrationRecord?.bankIfsc ?? '—';
 
   return (
     <div className="max-w-2xl mx-auto space-y-4 pt-1">
@@ -112,7 +127,7 @@ export function DocumentsKycPage({
         </div>
       </div>
 
-      {/* Vehicle & Bank Account Details */}
+      {/* Vehicle & Payout Details */}
       <div className="bg-white rounded-2xl border border-slate-200/90 p-5 space-y-4">
         <div className="space-y-2.5">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
@@ -134,7 +149,7 @@ export function DocumentsKycPage({
         <div className="border-t border-slate-100 pt-4 space-y-2.5">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
             <Building2 className="w-4 h-4 text-slate-500" />
-            <span>Bank Account Details</span>
+            <span>Payout Details</span>
           </div>
           <div className="divide-y divide-slate-100 text-xs">
             <div className="py-2 flex items-center justify-between">
@@ -142,19 +157,21 @@ export function DocumentsKycPage({
               <span className="font-medium text-slate-900">{bankHolder}</span>
             </div>
             <div className="py-2 flex items-center justify-between">
-              <span className="text-slate-500">Account Number</span>
+              <span className="text-slate-500">Account / UPI</span>
               <span className="font-mono font-semibold text-slate-900">{bankMasked}</span>
             </div>
-            <div className="py-2 flex items-center justify-between">
-              <span className="text-slate-500">IFSC Code</span>
-              <span className="font-mono font-semibold text-slate-900">{bankIfsc}</span>
-            </div>
+            {bankIfsc !== '—' && (
+              <div className="py-2 flex items-center justify-between">
+                <span className="text-slate-500">IFSC Code</span>
+                <span className="font-mono font-semibold text-slate-900">{bankIfsc}</span>
+              </div>
+            )}
           </div>
         </div>
       </div>
 
       {/* Registration / Resubmit CTA */}
-      {effectiveStatus !== 'verified' && (
+      {effectiveStatus !== 'verified' && effectiveStatus !== 'suspended' && (
         <button
           type="button"
           onClick={onStartRegistration}

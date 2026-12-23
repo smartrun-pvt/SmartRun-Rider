@@ -26,6 +26,7 @@ import { SignOutPage } from './SignOutPage';
 import { DocumentsKycPage } from './DocumentsKycPage';
 import { NotificationsPage } from './NotificationsPage';
 import type { PartnerAppSettings, PartnerNotificationItem } from '../../lib/deliveryWorkflow';
+import type { LiveDashboardKpis, LivePayoutAccountSummary } from '../../lib/dashboardHydration';
 
 export type ProfileSubPage =
   | 'main'
@@ -69,7 +70,7 @@ const DEMO_PROFILE = {
   phone: '+91 90000 00000',
   email: 'demo.rider@smartrun.in',
   dob: '01 Jan 1998',
-  address: '100 Feet Road, Indiranagar, Bengaluru',
+  address: 'Sector V, Salt Lake, Kolkata, WB 700091',
 };
 
 function getInitials(name: string): string {
@@ -96,6 +97,13 @@ interface ProfileTabViewProps {
   notifications?: PartnerNotificationItem[];
   onMarkAllNotificationsRead?: () => void;
   onMarkNotificationRead?: (id: string) => void;
+  dashboardKpis?: LiveDashboardKpis | null;
+  weeklyOrdersCount?: number;
+  nextPayoutLabel?: string;
+  payoutAccount?: LivePayoutAccountSummary | null;
+  dashboardLoading?: boolean;
+  dashboardError?: string | null;
+  onRetryDashboard?: () => void;
 }
 
 export function ProfileTabView({
@@ -115,21 +123,24 @@ export function ProfileTabView({
   notifications,
   onMarkAllNotificationsRead,
   onMarkNotificationRead,
+  dashboardKpis,
+  weeklyOrdersCount,
+  nextPayoutLabel,
+  payoutAccount,
+  dashboardLoading = false,
+  dashboardError = null,
+  onRetryDashboard,
 }: ProfileTabViewProps) {
   const isLoggedIn = signedInRider !== null;
 
   const displayName = signedInRider?.name || DEMO_PROFILE.name;
   const displayPhone = signedInRider?.phone || DEMO_PROFILE.phone;
   const displayEmail =
-    signedInRider?.email ||
-    (isLoggedIn ? 'arjun.sharma@smartrun.in' : DEMO_PROFILE.email);
+    signedInRider?.email || (isLoggedIn ? 'Not added' : DEMO_PROFILE.email);
   const displayDob =
-    signedInRider?.dob || (isLoggedIn ? '14 Aug 1996' : DEMO_PROFILE.dob);
+    signedInRider?.dob || (isLoggedIn ? 'Not added' : DEMO_PROFILE.dob);
   const displayAddress =
-    signedInRider?.address ||
-    (isLoggedIn
-      ? '12th Main, Indiranagar, Bengaluru, KA 560038'
-      : DEMO_PROFILE.address);
+    signedInRider?.address || (isLoggedIn ? 'Not added' : DEMO_PROFILE.address);
 
   // Render dedicated simple page for each Profile menu button
   if (profileSubPage === 'earning') {
@@ -137,6 +148,13 @@ export function ProfileTabView({
       <ProfileEarningPage
         isLoggedIn={isLoggedIn}
         onOpenFullEarnings={onOpenFullEarnings}
+        kpis={dashboardKpis}
+        weeklyOrdersCount={weeklyOrdersCount}
+        nextPayoutLabel={nextPayoutLabel}
+        payoutAccount={payoutAccount}
+        isLoading={dashboardLoading}
+        error={dashboardError}
+        onRetry={onRetryDashboard}
       />
     );
   }
@@ -146,6 +164,8 @@ export function ProfileTabView({
       <DocumentsKycPage
         isLoggedIn={isLoggedIn}
         kycStatus={signedInRider?.kycStatus ?? 'pending'}
+        accountStatus={signedInRider?.accountStatus}
+        suspendedReason={signedInRider?.suspendedReason}
         registrationRecord={registrationRecord}
         onStartRegistration={onOpenRegister}
       />

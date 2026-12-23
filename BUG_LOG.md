@@ -71,8 +71,9 @@
 
 ---
 
-### [ ] BUG-011 (CRITICAL / AUD-001): Registration silently drops KYC documents and bank payout details
-- **Root Cause:** `POST /api/auth/register` (`src/lib/routes.ts:585-599`) validates `documents`, `bankAccountHolder`, `bankAccountNumber`, and `bankIfsc`, then omits them when inserting into `delivery_partners`. No real binary upload or signed URL storage exists.
+### [x] BUG-011 (CRITICAL / AUD-001): Registration silently drops KYC documents and bank payout details *(Code Complete — Migration Required)*
+- **Root Cause:** `POST /api/auth/register` (`src/lib/routes.ts`) previously validated `documents`, `bankAccountHolder`, `bankAccountNumber`, and `bankIfsc`, then omitted them when inserting into `delivery_partners`. No real binary upload or signed URL storage existed.
+- **Stage 4 Fix:** Added `POST /api/partner/documents/upload-url` for signed uploads to private `partner-kyc-docs` bucket, persisted `partner_documents` + AES-256-GCM encrypted `partner_payout_accounts` (Bank or UPI) with rollback on insert failures, and added `/supabase/migrations/20261223_01_stage4_auth_kyc_payouts.sql` (handles `42703`/`PGRST204`/`42P01`/`PGRST205` safely until migration is applied).
 - **Permanent Guardrail:** Never mark registration complete until uploaded document metadata (`partner_documents`) and masked/encrypted payout records (`partner_payout_accounts`) are durably persisted via server-validated private Storage objects.
 
 ---
@@ -101,8 +102,9 @@
 
 ---
 
-### [ ] BUG-016 (HIGH / AUD-006): Dashboard defaults Online before auth/KYC check and renders hardcoded mock data
-- **Root Cause:** `App.tsx:2158` initializes `isOnline` to `true` before checking auth/approval status, and never hydrates `getMe`, `getOrders`, `getEarnings`, `getPayouts`, or `getShifts`. `ProfileEarningPage.tsx` also uses static demo arrays.
+### [x] BUG-016 (HIGH / AUD-006): Dashboard defaults Online before auth/KYC check and renders hardcoded mock data
+- **Root Cause:** `App.tsx` previously initialized `isOnline` to `true` before checking auth/approval status, and never hydrated `getDashboardSummary`, `getEarnings`, `getPayouts`, or `getShifts`. `ProfileEarningPage.tsx` and `ProfileTabView.tsx` also contained static signed-in demo values.
+- **Stage 5 Fix:** Changed default `isOnline` to `false` (synced from backend only after auth & `approved` check); added `GET /api/partner/dashboard` (IST KPIs + masked payout account) and `src/lib/dashboardHydration.ts` (unit-tested); hydrated dashboard/earnings/payouts/shifts via `Promise.allSettled` with `AbortController`; added `ConnectivityBanner` for offline/error retry; removed all hardcoded mock values for signed-in riders across `App.tsx`, `ProfileEarningPage.tsx`, and `ProfileTabView.tsx`.
 - **Permanent Guardrail:** Default `isOnline` to `false` until authenticated and `approved`. Hydrate dashboard KPIs, queues, earnings, payouts, and shifts from real backend endpoints with explicit loading/empty/error states.
 
 ---
@@ -113,19 +115,22 @@
 
 ---
 
-### [ ] BUG-018 (HIGH / AUD-008): Sequential `listUsers` scan for phone lookup during auth/registration
-- **Root Cause:** `findExistingSupabaseAuthUser` (`src/lib/routes.ts:188-217`) paginates `supabaseAdmin.auth.admin.listUsers` sequentially up to 2,000 accounts.
+### [x] BUG-018 (HIGH / AUD-008): Sequential `listUsers` scan for phone lookup during auth/registration *(Code Complete — Migration Required)*
+- **Root Cause:** `findExistingSupabaseAuthUser` (`src/lib/routes.ts`) previously paginated `supabaseAdmin.auth.admin.listUsers` sequentially up to 2,000 accounts.
+- **Stage 4 Fix:** Replaced the `listUsers` scan with indexed `find_auth_user_id_by_phone_or_email` SECURITY DEFINER RPC (revoked from `PUBLIC`, `anon`, and `authenticated`), defined in `/supabase/migrations/20261223_01_stage4_auth_kyc_payouts.sql`.
 - **Permanent Guardrail:** Resolve partner auth identities via indexed database columns (`phone`/`firebase_uid`/`supabase_user_id`), never by scanning `auth.admin.listUsers`.
 
 ---
 
-### [ ] BUG-019 (HIGH / AUD-009 & AUD-015): Session drops on reload, 503 login bypass skips active check, and ephemeral secret fallback
-- **Root Cause:** `apiClient.ts` holds `access_token` only in memory and drops `refresh_token`. `LoginPage.tsx:491-511` falls back to Firestore on `503`/network failure without verifying `delivery_partners.is_active`. `src/lib/env.ts:18,51` falls back to a random session secret even in production.
+### [x] BUG-019 (HIGH / AUD-009 & AUD-015): Session drops on reload, 503 login bypass skips active check, and ephemeral secret fallback
+- **Root Cause:** `apiClient.ts` held `access_token` only in memory and dropped `refresh_token`. `LoginPage.tsx` fell back to Firestore on `503`/network failure without verifying `delivery_partners.is_active`. `src/lib/env.ts` fell back to a random session secret even in production.
+- **Stage 4 Fix:** Added `POST /api/auth/refresh` and `POST /api/auth/logout` with iframe-safe `HttpOnly` cookie (`smartrun_refresh`) + CSRF `Origin`/`X-Requested-With` validation + single-flight `apiClient.refreshSession()` retry; removed `503`/network login bypasses and unverified Firestore `onAuthStateChanged` session restore; added fail-fast `ConfigError` when `NODE_ENV === 'production'` and `SESSION_SECRET.length < 32`.
 - **Permanent Guardrail:** Persist refresh tokens only in `HttpOnly; Secure; SameSite` cookies, never allow login fallback to bypass server-side approval/active checks, and fail fast at startup if `SESSION_SECRET` is unset in production.
 
 ---
 
-### [ ] BUG-020 (MEDIUM / AUD-013, AUD-014 & AUD-018): Brand/geography drift, raw phone exposure, and hardcoded KYC/date strings
-- **Root Cause:** `metadata.json` (`EatFit Delivery Partner`), `deliveryWorkflow.ts` & `ProfileTabView.tsx` (Bengaluru locations, `KA01AB1234`, hardcoded `'10 Aug 2026'`), `ProfileSettingsPage.tsx:206` (Kannada instead of Bengali), and `App.tsx:216,238,252,266` (food-delivery merchant names) conflict with SmartRUN India Kolkata construction/electrical operations. `OrderWorkflowView.tsx:1166` exposes raw `tel:` customer numbers; `DocumentsKycPage.tsx:62-76` fabricates verified PDF filenames.
+### [ ] BUG-020 (MEDIUM / AUD-013, AUD-014 & AUD-018): Brand/geography drift, raw phone exposure, and hardcoded KYC/date strings *(Stage 3 & 4 partially resolved)*
+- **Root Cause:** `metadata.json` (`EatFit Delivery Partner`), `deliveryWorkflow.ts` & `ProfileTabView.tsx` (Bengaluru locations, `KA01AB1234`, hardcoded `'10 Aug 2026'`), `ProfileSettingsPage.tsx` (Kannada instead of Bengali), and `App.tsx` (food-delivery merchant names) conflicted with SmartRUN India Kolkata construction/electrical operations. `OrderWorkflowView.tsx` exposes raw `tel:` customer numbers; `DocumentsKycPage.tsx` fabricated verified PDF filenames.
+- **Stage 3 & 4 Status:** Completed Kolkata hub registry (`src/lib/kolkataHubs.ts`), electrical & construction SKUs, Bengali (`bn`) replacing Kannada (`kn`), `WB02` plate examples, dynamic `formatIstDateLabel()`, replaced food merchant names and meal shift tags, and removed fabricated KYC PDF/plate/IFSC defaults in `DocumentsKycPage.tsx` (now displays honest `'Not uploaded'` / `'—'` and `Account Suspended` card). **Still open:** `metadata.json` name (locked by environment rule), raw `tel:` exposure (`AUD-014`, Stage 8), and live Earnings dates (Stage 5/9).
 - **Permanent Guardrail:** Align all copy, hubs, SKUs, and language options to SmartRUN India (Kolkata / Bengali + English + Hindi), gate customer phone access by active delivery stage (preferring masked calling), and display only backend-verified KYC metadata and dynamic `Asia/Kolkata` dates.
 

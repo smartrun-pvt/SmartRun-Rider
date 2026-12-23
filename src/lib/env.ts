@@ -38,6 +38,13 @@ export function getServerEnv(): ServerEnv {
     ])
   );
 
+  const rawSessionSecret = (process.env.SESSION_SECRET || '').trim();
+  if (isProduction && rawSessionSecret.length < 32) {
+    throw new ConfigError(
+      'Missing or weak SESSION_SECRET in production (minimum 32 characters required)'
+    );
+  }
+
   return {
     nodeEnv,
     isProduction,
@@ -48,7 +55,7 @@ export function getServerEnv(): ServerEnv {
     supabaseUrl: (process.env.SUPABASE_URL || '').trim(),
     supabaseServiceRoleKey: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
     supabaseAnonKey: (process.env.SUPABASE_ANON_KEY || '').trim(),
-    sessionSecret: (process.env.SESSION_SECRET || '').trim() || EPHEMERAL_DEV_SESSION_SECRET,
+    sessionSecret: rawSessionSecret || EPHEMERAL_DEV_SESSION_SECRET,
     firebaseServiceAccount: (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim(),
   };
 }

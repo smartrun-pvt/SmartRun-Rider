@@ -193,10 +193,10 @@ test('completed delivery updates today earnings with exact mathematical reconcil
 });
 
 test('navigation map URL builder honors Google and Apple Maps preferences', () => {
-  const googleUrl = buildNavigationMapUrl({ lat: 12.9784, lng: 77.6408 }, 'google');
+  const googleUrl = buildNavigationMapUrl({ lat: 22.5726, lng: 88.431 }, 'google');
   assert.equal(googleUrl.startsWith('https://www.google.com/maps/dir/'), true);
 
-  const appleUrl = buildNavigationMapUrl({ lat: 12.9784, lng: 77.6408 }, 'apple');
+  const appleUrl = buildNavigationMapUrl({ lat: 22.5726, lng: 88.431 }, 'apple');
   assert.equal(appleUrl.startsWith('https://maps.apple.com/'), true);
 });
 

@@ -40,6 +40,8 @@ export interface SignedInRider {
   name: string;
   phone: string;
   kycStatus: string;
+  accountStatus?: 'pending' | 'approved' | 'rejected' | 'suspended';
+  suspendedReason?: string;
   email?: string;
   dob?: string;
   address?: string;
@@ -475,7 +477,7 @@ export function LoginPage({
       const firebaseUser = credential.user;
       const idToken = await firebaseUser.getIdToken();
 
-      const firestoreProfile = await syncRiderProfileToFirestore(firebaseUser);
+      await syncRiderProfileToFirestore(firebaseUser).catch(() => {});
 
       try {
         const result = await riderApi.loginWithFirebaseToken(idToken);
@@ -484,30 +486,25 @@ export function LoginPage({
           name: result.partner.name,
           phone: formatDisplayPhone(result.partner.phone),
           kycStatus: result.partner.kyc_status,
+          accountStatus: result.partner.account_status,
+          suspendedReason: result.partner.suspended_reason ?? undefined,
           email: result.partner.email ?? undefined,
+          address: result.partner.address ?? undefined,
         });
         return;
       } catch (apiErr) {
+        await signOut(auth).catch(() => {});
         if (apiErr instanceof ApiError) {
           if (apiErr.status === 503) {
-            onLoginSuccess({
-              id: firebaseUser.uid,
-              name: firestoreProfile.name,
-              phone: formatDisplayPhone(firestoreProfile.phone),
-              kycStatus: firestoreProfile.kycStatus,
-            });
+            setErrorMsg(
+              'Partner verification service is currently unavailable. Please contact support or try again shortly.'
+            );
             return;
           }
-          await signOut(auth).catch(() => {});
           setErrorMsg(apiErr.message);
           return;
         }
-        onLoginSuccess({
-          id: firebaseUser.uid,
-          name: firestoreProfile.name,
-          phone: formatDisplayPhone(firestoreProfile.phone),
-          kycStatus: firestoreProfile.kycStatus,
-        });
+        setErrorMsg('Unable to verify your partner account right now. Check your connection and try again.');
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
